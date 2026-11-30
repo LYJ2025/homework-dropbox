@@ -4048,6 +4048,13 @@ def _safe_next(raw: str) -> str:
     # 只允许站内路径, 防止开放重定向
     return v if v.startswith("/") and not v.startswith("//") else "/admin"
 
+@app.after_request
+def _no_store_admin(resp):
+    # 管理端页面必须每次回源, 避免浏览器把旧文案/旧设置缓存下来
+    if request.path.startswith("/admin") and "text/html" in (resp.mimetype or ""):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 @app.get("/admin/login")
 def admin_login_page():
     if is_admin():
