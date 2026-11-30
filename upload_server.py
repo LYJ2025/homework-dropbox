@@ -353,7 +353,7 @@ MIME_EXT.update({
 })
 # 默认班级(名单未写班级时用它)
 CLASS_FILE = os.path.join(DATA_DIR, ".class_default")
-DEFAULT_CLASS = "2026级信息安全班"
+DEFAULT_CLASS = "班级"
 # 文件夹专属命名模板: {"文件夹名": "班级 姓名 学号"} —— 覆盖全局模板
 FOLDER_TPL_FILE = os.path.join(DATA_DIR, ".folder_tpl.json")
 # 文件夹提交截止时间: {"文件夹名": "2026-11-08 23:59"} —— 精确到分钟
@@ -425,7 +425,7 @@ def _json_reject(e):
 def parse_roster_full(txt: str):
     """名单文本按行解析为 [(姓名, 学号, 班级), ...]; 学号/班级可为 ''(未提供)。
     每行: 姓名、学号、班级用空格/制表符/逗号分隔, 顺序不限。
-    班级的判定: 长度≥3 且含「班」或「级」(如 2026级信息安全班), 其余非数字段并入姓名。
+    班级的判定: 长度≥3 且含「班」或「级」(如 2026级计算机班), 其余非数字段并入姓名。
     姓名去重保序。"""
     out, seen = [], set()
     for line in (txt or "").splitlines():
@@ -596,7 +596,7 @@ def today_str() -> str:
 def render_template(tpl: str, rname: str, sid: str, stem: str,
                     cls: str = "") -> str:
     """把模板里的五个关键字替换为实际值, 其余字符(连接符号)原样保留。
-    例: 模板「班级 姓名 学号」+ 2026级信息安全班/张三/17 → 「2026级信息安全班 张三 17」
+    例: 模板「班级 姓名 学号」+ 2026级计算机班/张三/17 → 「2026级计算机班 张三 17」
 
     必须单遍替换: 原来的 out.replace 串行替换会让"替换进去的值"再被后面的关键字扫一遍,
     例如模板「文件名称」+ 主名「我的姓名表」会变成「我的张三表」(姓名被吃),
@@ -1614,6 +1614,7 @@ body{display:flex;flex-direction:column;align-items:center;justify-content:flex-
 .sitehead{position:relative;z-index:2;width:100%;box-sizing:border-box;display:flex;
  align-items:center;justify-content:space-between;gap:16px;padding:14px 22px 11px}
 .sitelink{display:flex;align-items:center;flex:0 0 auto;text-decoration:none;
+ .sitetitle{font-size:19px;font-weight:800;letter-spacing:.5px;color:#2b3a67}
  border-radius:8px;transition:opacity .18s,transform .18s}
 .sitelink:hover{opacity:.78;transform:translateY(-1px)}
 .sitelink picture{display:flex;align-items:center}
@@ -1866,12 +1867,7 @@ __EMBED_CSS__
 </style>
 <div class="orb a"></div><div class="orb b"></div><div class="orb c"></div>
 <header class=sitehead>
-<a class=sitelink href="https://www.dali.edu.cn/" target="_blank" rel="noopener noreferrer" title="大理大学官网">
- <picture>
-  <source media="(min-width:801px)" srcset="/logo-full.png">
-  <img class=sitelogo src="/logo.png" alt="大理大学">
- </picture></a>
-<button type=button class=sitecls id=clsbtn title="查看班级介绍">2026级信息安全班</button>
+<a class=sitelink href="/" title="作业收集箱"><span class=sitetitle>作业收集箱</span></a>
 </header>
 <div class=siterule></div>
 <div class=siteacts>
@@ -1938,22 +1934,6 @@ __ANNOUNCE__
 <p class=msg id=msg></p>
 __BEIAN__
 </div>
-<!--CLS_START-->
-<div class=clsmask id=clsmask>
- <div class="glass clsbox">
-  <button type=button class=clsclose id=clsclose title="关闭">✕</button>
-  <h3>2026级信息安全班</h3>
-  <p class=clssub>大理大学 · 数学与计算机学院</p>
-  <h4>关于我们</h4>
-  <p>2026 年 9 月，49 位同学怀揣着对计算机与信息科学技术的兴趣和向往，从全国各地来到云南大理，组成这个班。</p>
-  <p>我们属于大理大学数学与计算机学院——学院办学始于 1978 年，现有数学与应用数学、计算机科学与技术、通信工程、信息安全四个本科专业。</p>
-  <h4>我们的专业 · 信息安全</h4>
-  <p>信息安全专业 2017 年开始招生，学制四年，授予工学学士学位。2022 年在云南省高校本科专业综合评价中排名第一。</p>
-  <p style="margin-bottom:6px">我们所学：</p>
-  <p class=clskw>程序设计基础、计算机网络、信息安全数学基础、网络攻防技术、网络安全协议、软件安全与漏洞分析、密码学、计算机取证技术。</p>
- </div>
-</div>
-<!--CLS_END-->
 <div class=mask id=dupmask>
  <div class="glass dlg">
   <h3><svg class=svgico style="color:#b8860b" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5 2.8 20h18.4Z"/><path d="M12 10v4"/><path d="M12 17.2v.1"/></svg>检测到重复提交</h3>
@@ -2559,54 +2539,10 @@ render();
  updateBadge();
  if(!getCur())setTimeout(open,320);
 })();
-(function(){
- var b=document.getElementById('clsbtn'),m=document.getElementById('clsmask'),x=document.getElementById('clsclose');
- if(!b||!m)return;
- function open(){m.classList.add('show')}
- function close(){m.classList.remove('show')}
- b.onclick=open;
- if(x)x.onclick=close;
- m.addEventListener('click',function(e){if(e.target===m)close()});
- document.addEventListener('keydown',function(e){
-  if(e.key==='Escape'&&m.classList.contains('show'))close();
- });
-})();
 </script></body></html>""")
 
 def load_beian() -> str:
-    """页脚备案与举报渠道: 读 DATA_DIR 下的 .icp / .police / .contact 三个文本文件。
-    每个编号都带官方查询链接(工信部 beian.miit.gov.cn / 公安部 beian.mps.gov.cn),
-    缺失的文件自动跳过。拿到编号后只需写文件, 不用改代码、不用重新部署。
-    .police 留空时页脚只显示 ICP; 写入后自动与 ICP 并列同行, 无需调整布局。"""
-    def rd(name):
-        try:
-            with open(os.path.join(DATA_DIR, name), encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
-            return ""
-    icp, police, contact = rd(".icp"), rd(".police"), rd(".contact")
-    if not (icp or police or contact):
-        return ""
-    marks = []
-    if icp:
-        marks.append('<a href="https://beian.miit.gov.cn/" target="_blank" '
-                     'rel="noopener noreferrer">%s</a>' % html.escape(icp))
-    if police:
-        code = re.sub(r"\D", "", police)          # 查询参数只取数字
-        href = ("https://beian.mps.gov.cn/#/query/webSearch?code=" + code
-                if code else "https://beian.mps.gov.cn/")
-        marks.append('<span class=beianpol><img class=beianico src="/beian-icon.png" '
-                     'alt="">%s</span>'
-                     % ('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
-                        % (html.escape(href), html.escape(police))))
-    rows = []
-    if marks:
-        rows.append('<div class=sfrow>' + '<span class=beiansep>·</span>'.join(marks) + '</div>')
-    if contact:
-        rows.append('<div class=sfrow>违法与不良信息举报邮箱：'
-                    '<a href="mailto:%s">%s</a></div>'
-                    % (html.escape(contact), html.escape(contact)))
-    return '<div class=sitefoot>' + ''.join(rows) + '</div>'
+    return ""
 
 def _site_logo(name):
     """站点标识文件: 放在 data/ 下, 换图只需替换文件, 不用改代码、不用重启。
@@ -2615,24 +2551,6 @@ def _site_logo(name):
     if not os.path.isfile(p):
         abort(404)
     return send_file(p, mimetype="image/png", max_age=86400)
-
-
-@app.get("/logo.png")
-def site_logo():
-    """简版(校徽+校名), 窄屏使用"""
-    return _site_logo("logo.png")
-
-
-@app.get("/logo-full.png")
-def site_logo_full():
-    """完整版(含校训), 宽屏使用"""
-    return _site_logo("logo-full.png")
-
-
-@app.get("/beian-icon.png")
-def site_beian_icon():
-    """公安联网备案图标(官方 36x40): 放在 data/beian-icon.png"""
-    return _site_logo("beian-icon.png")
 
 
 @app.get("/pattern.svg")
@@ -2692,7 +2610,7 @@ def index_html(embed: bool = False) -> str:
         max_mb_v, max_files_v, admin_mode = "Infinity", "Infinity", "true"
         pick_title, multiple_attr = "点击选择文件（可多选）", " multiple"
         embed_css = ("html,body{background:transparent!important}.orb{display:none!important}"
-                     ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts,.clsmask{display:none!important}"
+                     ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts{display:none!important}"
                      "body{padding:0!important}h1,.sub{display:none!important}"
                      ".wrap{max-width:100%!important;padding:0!important;margin:0!important}"
                      ".drop small:empty{display:none}")
@@ -2735,7 +2653,7 @@ def upload_pane_parts():
     # .wrap{max-width:100%!important} 会把管理页的 780px 限宽顶掉变成通栏)。
     for rule in ("html,body{background:transparent!important}",
                  ".orb{display:none!important}",
-                 ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts,.clsmask{display:none!important}",
+                 ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts{display:none!important}",
                  "body{padding:0!important}",
                  "h1,.sub{display:none!important}",
                  ".wrap{max-width:100%!important;padding:0!important;margin:0!important}",
@@ -3187,7 +3105,7 @@ __UP_JS__
    <div class=fld>
     <span class=cap>默认班级（名单里没写班级时使用）</span>
     <input type=text name=class_name value="__CLS__" maxlength=40
-     placeholder="如: 2026级信息安全班">
+     placeholder="如: 2026级计算机班">
    </div>
    <div class=fld>
     <span class=cap>命名模板（全局默认）</span>
@@ -3579,7 +3497,7 @@ function updTpl(){
  const d=new Date();
  const today=d.getFullYear()+'.'+(d.getMonth()+1)+'.'+d.getDate();
  const s=(tplIn.value||'').replace(/文件名称/g,'example')
-  .replace(/班级/g,'2026级信息安全班').replace(/姓名/g,'张三')
+  .replace(/班级/g,'2026级计算机班').replace(/姓名/g,'张三')
   .replace(/学号/g,'20260000000001').replace(/日期/g,today);
  tplPrev.textContent=s||'(模板为空)';
 }
@@ -5031,26 +4949,16 @@ def api_folders():
 
 @app.get("/api/meta")
 def api_meta():
-    """同学端首屏需要的公共信息: 公告 / 上限 / 模板 / 班级 / 备案号"""
+    """同学端首屏需要的公共信息: 公告 / 上限 / 模板 / 班级"""
     cfg = load_config()
     ann = load_announcement()
-    icp, police = "", ""
-    try:
-        icp = open(os.path.join(DATA_DIR, ".icp"), encoding="utf-8").read().strip()
-    except OSError:
-        pass
-    try:
-        police = open(os.path.join(DATA_DIR, ".police"), encoding="utf-8").read().strip()
-    except OSError:
-        pass
     return _api({"ok": True,
                  "announcement": ann or {},
                  "defaultClass": load_default_class(),
                  "template": cfg["template"],
                  "recognize": bool(cfg.get("recognize")),
                  "normalize": bool(cfg.get("normalize")),
-                 "maxMb": cfg["max_mb"], "maxFiles": 1,
-                 "icp": icp, "police": police})
+                 "maxMb": cfg["max_mb"], "maxFiles": 1})
 
 
 @app.get("/api/names")
