@@ -3,9 +3,14 @@
 # UI: 液态玻璃 (Liquid Glass) 风格
 # 文件夹: uploads/ 根目录 = "未分类"(默认), 子目录 = 自定义文件夹
 # 删除文件夹时, 其中所有文件一并删除(前端 confirm 明确提示)
-import os, io, re, time, shutil, secrets, zipfile, html, json
+import os, io, re, time, shutil, secrets, zipfile, html, json, calendar, mimetypes, copy, hmac, hashlib
+from datetime import datetime
 from urllib.parse import quote
-from flask import Flask, request, send_file, abort, Response, redirect
+from flask import Flask, request, send_file, abort, Response, redirect, g, has_request_context
+try:
+    import magic as _libmagic
+except Exception:
+    _libmagic = None
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # 数据目录：默认与代码同目录；可用环境变量 DATA_DIR 指向任意可写目录
@@ -18,11 +23,343 @@ ANNOUNCE_FILE = os.path.join(DATA_DIR, ".announcement")
 CONFIG_FILE = os.path.join(DATA_DIR, ".upload_config")
 # 免交名单: {文件夹名: [姓名...]} —— 按文件夹独立, 长期持久化(不随重启丢失)
 EXEMPT_FILE = os.path.join(DATA_DIR, ".exempt.json")
+# 服务端危险文件类型黑名单(仅前端拦截可被直接 POST 绕过, 故服务端必须再拦一次)
+BLOCKED_EXT = {"exe", "bat", "cmd", "com", "scr", "msi", "apk", "jar", "vbs",
+               "ps1", "sh", "dll", "so", "php", "jsp", "asp", "aspx", "cgi"}
+# 文件头(十六进制)校验: 扩展名 -> [(偏移, 字节)]。防止把别的文件改名成 .png/.pdf 等。
+MAGIC_RULES = {
+    "png": [(0, b"\x89PNG\r\n\x1a\n")],
+    "jpg": [(0, b"\xff\xd8\xff")],
+    "jpeg": [(0, b"\xff\xd8\xff")],
+    "jpe": [(0, b"\xff\xd8\xff")],
+    "gif": [(0, b"GIF87a"), (0, b"GIF89a")],
+    "webp": [(0, b"RIFF"), (8, b"WEBP")],
+    "bmp": [(0, b"BM")],
+    "tif": [(0, b"II*\x00"), (0, b"MM\x00*")],
+    "tiff": [(0, b"II*\x00"), (0, b"MM\x00*")],
+    "zip": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "docx": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "xlsx": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "pptx": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "odt": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "ods": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "odp": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "epub": [(0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08")],
+    "rar": [(0, b"Rar!\x1a\x07")],
+    "7z": [(0, b"7z\xbc\xaf\x27\x1c")],
+    "gz": [(0, b"\x1f\x8b")],
+    "tgz": [(0, b"\x1f\x8b")],
+    "tar": [(257, b"ustar")],
+    "mp4": [(4, b"ftyp")],
+    "m4v": [(4, b"ftyp")],
+    "mov": [(4, b"ftyp")],
+    "m4a": [(4, b"ftyp")],
+    "3gp": [(4, b"ftyp")],
+    "heic": [(4, b"ftyp")],
+    "heif": [(4, b"ftyp")],
+    "avi": [(0, b"RIFF"), (8, b"AVI ")],
+    "wav": [(0, b"RIFF"), (8, b"WAVE")],
+    "mkv": [(0, b"\x1aE\xdf\xa3")],
+    "webm": [(0, b"\x1aE\xdf\xa3")],
+    "mp3": [(0, b"ID3"), (0, b"\xff\xfb"), (0, b"\xff\xf3"), (0, b"\xff\xf2"), (0, b"\xff\xfa")],
+    "ogg": [(0, b"OggS")],
+    "oga": [(0, b"OggS")],
+    "opus": [(0, b"OggS")],
+    "flac": [(0, b"fLaC")],
+    "iso": [(0x8001, b"CD001")],
+    "psd": [(0, b"8BPS")],
+    "ps": [(0, b"%!PS")],
+    "eps": [(0, b"%!PS"), (0, b"\xc5\xd0\xd3\xc6")],
+    "rtf": [(0, b"{\\rtf")],
+    "doc": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "xls": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "ppt": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "wps": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "et": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "dps": [(0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")],
+    "woff": [(0, b"wOFF")],
+    "woff2": [(0, b"wOF2")],
+    "ttf": [(0, b"\x00\x01\x00\x00")],
+    "otf": [(0, b"OTTO")],
+    "sqlite": [(0, b"SQLite format 3\x00")],
+    "db": [(0, b"SQLite format 3\x00")],
+}
+MAGIC_RULES.update({
+    "pdf": [(0, b"%PDF-")],
+    "ico": [(0, b"\x00\x00\x01\x00")],
+    "aac": [(0, b"\xff\xf1"), (0, b"\xff\xf9")],
+    "wma": [(0, b"0&\xb2u\x8ef\xcf\x11")],
+    "wmv": [(0, b"0&\xb2u\x8ef\xcf\x11")],
+    "asf": [(0, b"0&\xb2u\x8ef\xcf\x11")],
+    "ape": [(0, b"MAC ")],
+    "mid": [(0, b"MThd")], "midi": [(0, b"MThd")],
+    "amr": [(0, b"#!AMR")],
+    "flv": [(0, b"FLV")],
+    "mpg": [(0, b"\x00\x00\x01\xba")],
+    "mpeg": [(0, b"\x00\x00\x01\xba")],
+    "vob": [(0, b"\x00\x00\x01\xba")],
+    "rmvb": [(0, b".RMF")],
+    "bz2": [(0, b"BZh")],
+    "xz": [(0, b"\xfd7zXZ\x00")],
+    "z": [(0, b"\x1f\x9d")],
+    "lz": [(0, b"LZIP")],
+    "lzma": [(0, b"\x5d\x00\x00")],
+    "cab": [(0, b"MSCF")],
+    "deb": [(0, b"!<arch>\ndebian-binary")],
+    "rpm": [(0, b"\xed\xab\xee\xdb")],
+    "pkg": [(0, b"xar!")],
+    "vhdx": [(0, b"vhdxfile")],
+    "vmdk": [(0, b"KDMV")],
+    "vdi": [(0, b"<<< Oracle VM VirtualBox Disk Image >>>")],
+    "qcow2": [(0, b"QFI\xfb")],
+    "mobi": [(60, b"BOOKMOBI"), (60, b"TEXtREAd")],
+    "azw3": [(60, b"BOOKMOBI")],
+    "djvu": [(0, b"AT&TFORM")],
+    "mdb": [(4, b"Standard Jet DB")],
+    "accdb": [(4, b"Standard ACE DB")],
+    "pst": [(0, b"!BDN")],
+    "ost": [(0, b"!BDN")],
+    "jks": [(0, b"\xfe\xed\xfe\xed")],
+    "lnk": [(0, b"L\x00\x00\x00\x01\x14\x02\x00")],
+    "nes": [(0, b"NES\x1a")],
+    "gba": [(0xA0, b"\x24\xff\xae\x51")],
+    "nds": [(0xC0, b"NTR"), (0xC0, b"TWL")],
+    "class": [(0, b"\xca\xfe\xba\xbe")],
+    "elf": [(0, b"\x7fELF")],
+    "so": [(0, b"\x7fELF")],
+    "exe": [(0, b"MZ")],
+    "dll": [(0, b"MZ")],
+    "sys": [(0, b"MZ")],
+    "dylib": [(0, b"\xfe\xed\xfa\xce"), (0, b"\xce\xfa\xed\xfe"),
+              (0, b"\xfe\xed\xfa\xcf"), (0, b"\xcf\xfa\xed\xfe")],
+    "macho": [(0, b"\xfe\xed\xfa\xce"), (0, b"\xce\xfa\xed\xfe"),
+              (0, b"\xfe\xed\xfa\xcf"), (0, b"\xcf\xfa\xed\xfe")],
+    "a": [(0, b"!<arch>\n")],
+    "fig": [(0, b"fig-kiwi")],
+    "blend": [(0, b"BLENDER")],
+    "fbx": [(0, b"Kaydara FBX Binary  \x00")],
+    "glb": [(0, b"glTF")],
+    "3ds": [(0, b"\x4d\x4d")],
+    "dwg": [(0, b"AC10")],
+})
+TEXT_EXTS = {
+    "txt", "csv", "tsv", "md", "markdown", "tex", "fb2", "html", "htm",
+    "css", "js", "mjs", "cjs", "jsx", "ts", "tsx", "vue", "svelte",
+    "xml", "json", "yaml", "yml", "toml", "rss", "atom",
+    "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "java", "kt", "swift",
+    "go", "rs", "py", "pyw", "rb", "pl", "lua", "r", "m", "mm",
+    "scala", "dart", "sql", "asm", "s",
+    "ini", "cfg", "conf", "properties", "env", "reg", "plist",
+    "lock", "bak", "tmp", "temp", "old", "swp",
+    "eml", "mbox", "vcf", "ics", "pem", "crt", "cer", "key", "csr",
+    "srt", "ass", "vtt", "sub", "nfo", "torrent", "url", "desktop",
+    "md5", "sha1", "sha256", "sfv", "cue", "ovf", "dae", "gltf",
+    "step", "stp", "iges", "igs", "dxf", "obj", "ma", "stl", "fbx",
+    "vmdk", "log", "rtf",
+}
+# 没有稳定文件头的格式: 内容识别为未知二进制时, 允许其声明扩展名
+OPAQUE_EXTS = {
+    "max", "mb", "skp", "sav", "rom", "dat", "part", "crdownload",
+    "download", "tmp", "temp", "old", "bak", "swp", "lock", "fnt",
+    "pyc", "pyo", "pdb", "lib", "img", "bin", "raw", "stl", "3ds",
+    "indd", "fig", "afdesign", "afphoto", "cdr", "dwg", "vmdk",
+    "vdi", "vhd", "vhdx", "qcow2", "pkg", "eot", "db", "blend", "glb", "fbx", "dmg",
+    "obj", "sfc", "plist", "mb", "skp", "max", "sav", "rom",
+}
+# 同一真实格式允许的扩展名别名
+_FTYP = {"mp4", "m4v", "mov", "m4a", "3gp"}
+_ASF = {"wma", "wmv", "asf"}
+_TIFF = {"tif", "tiff", "cr2", "nef", "arw", "dng", "raw"}
+FAMILY_ALIASES = {
+    "jpg": {"jpg", "jpeg", "jpe", "jfif"},
+    "tif": _TIFF,
+    "mp4": _FTYP,
+    "heic": {"heic", "heif"},
+    "avif": {"avif"},
+    "doc": {"doc", "wps"},
+    "xls": {"xls", "et"},
+    "ppt": {"ppt", "dps"},
+    "zip": {"zip", "cbz", "pages", "numbers", "key", "sketch", "xd",
+            "afdesign", "afphoto"},
+    "rar": {"rar", "cbr"},
+    "gz": {"gz", "tgz"},
+    "tar": {"tar", "ova"},
+    "exe": {"exe", "dll", "sys", "com", "scr", "fon"},
+    "so": {"so", "elf", "o", "appimage"},
+    "dylib": {"dylib", "macho"},
+    "a": {"a", "lib"},
+    "db": {"db", "sqlite", "sqlite3"},
+    "sqlite": {"db", "sqlite", "sqlite3"},
+    "mdb": {"mdb", "accdb"},
+    "accdb": {"mdb", "accdb"},
+    "pst": {"pst", "ost"},
+    "ost": {"pst", "ost"},
+    "pem": {"pem", "key", "crt", "cer", "csr"},
+    "der": {"der", "p12", "pfx", "key", "crt", "cer", "csr"},
+    "html": {"html", "htm"},
+    "xml": {"xml", "rss", "atom", "dae", "ovf", "plist", "fb2"},
+    "json": {"json", "gltf"},
+    "ts": {"ts", "mts"},
+    "iso": {"iso", "img", "bin"},
+    "pdf": {"pdf", "ai"},
+    "ps": {"ps", "eps", "ai"},
+    "svg": {"svg"},
+    "txt": TEXT_EXTS,
+    "key": {"key"},
+    "mp3": {"mp3"},
+    "wav": {"wav"},
+    "flac": {"flac"},
+    "aac": {"aac"},
+    "ogg": {"ogg", "oga", "opus"},
+    "wma": _ASF,
+    "wmv": _ASF,
+    "avi": {"avi"},
+    "mkv": {"mkv", "webm"},
+    "webm": {"mkv", "webm"},
+    "flv": {"flv"},
+    "mpg": {"mpg", "mpeg", "vob"},
+    "mpeg": {"mpg", "mpeg", "vob"},
+    "vob": {"mpg", "mpeg", "vob"},
+    "mts": {"ts", "mts"},
+    "rmvb": {"rmvb"},
+    "djvu": {"djvu"},
+    "mobi": {"mobi", "azw3"},
+    "azw3": {"mobi", "azw3"},
+    "epub": {"epub"},
+    "docx": {"docx"},
+    "xlsx": {"xlsx"},
+    "pptx": {"pptx"},
+    "odt": {"odt"},
+    "ods": {"ods"},
+    "odp": {"odp"},
+    "pages": {"pages", "zip"},
+    "numbers": {"numbers", "zip"},
+    "sketch": {"sketch", "zip"},
+    "xd": {"xd", "zip"},
+    "afdesign": {"afdesign", "zip"},
+    "afphoto": {"afphoto", "zip"},
+    "cbz": {"cbz", "zip"},
+    "cbr": {"cbr", "rar"},
+    "jks": {"jks"},
+    "lnk": {"lnk"},
+    "nes": {"nes"},
+    "gba": {"gba"},
+    "nds": {"nds"},
+    "ttf": {"ttf"},
+    "otf": {"otf"},
+    "woff": {"woff"},
+    "woff2": {"woff2"},
+}
+FAMILY_ALIASES.update({
+    "ai": {"ai", "pdf", "ps", "eps"},
+    "gltf": {"gltf", "json"},
+    "json": {"json", "gltf"} | TEXT_EXTS,
+    "srt": {"srt", "ass", "vtt", "sub"},
+    "ass": {"srt", "ass", "vtt", "sub"},
+    "vtt": {"srt", "ass", "vtt", "sub"},
+    "sub": {"srt", "ass", "vtt", "sub"},
+    "fb2": {"fb2", "xml"},
+    "plist": {"plist", "xml"},
+    "step": {"step", "stp"},
+    "stp": {"step", "stp"},
+    "torrent": {"torrent"},
+    "eml": {"eml", "mbox"},
+    "dae": {"xml", "rss", "atom", "dae", "ovf", "plist", "fb2"},
+    "ovf": {"xml", "rss", "atom", "dae", "ovf", "plist", "fb2"},
+    "msg": {"msg"},
+    "msi": {"msi"},
+    "eot": {"eot"},
+    "dmg": {"dmg"},
+    "pkg": {"pkg"},
+    "deb": {"deb"},
+    "rpm": {"rpm"},
+    "mts": {"ts", "mts"},
+    "midi": {"mid", "midi"},
+    "mpeg": {"mpg", "mpeg", "vob"},
+    "oga": {"ogg", "oga", "opus"},
+})
+EXT_CANON = {
+    "jpeg": "jpg", "jpe": "jpg", "jfif": "jpg", "tiff": "tif",
+    "htm": "html", "mpeg": "mpg", "midi": "mid", "oga": "ogg",
+    "sqlite3": "sqlite", "cr2": "tif", "nef": "tif", "arw": "tif",
+    "dng": "tif",
+}
+MIME_EXT = {
+    "application/pdf": "pdf",
+    "application/zip": "zip",
+    "application/x-zip-compressed": "zip",
+    "application/x-rar": "rar", "application/vnd.rar": "rar",
+    "application/x-rar-compressed": "rar",
+    "application/x-7z-compressed": "7z",
+    "application/gzip": "gz", "application/x-gzip": "gz",
+    "application/x-bzip2": "bz2", "application/x-xz": "xz",
+    "application/x-compress": "z", "application/x-lzip": "lz",
+    "application/x-lzma": "lzma", "application/vnd.ms-cab-compressed": "cab",
+    "application/x-iso9660-image": "iso", "application/x-cd-image": "iso",
+    "application/x-apple-diskimage": "dmg", "application/x-xar": "pkg",
+    "application/x-debian-package": "deb", "application/x-rpm": "rpm",
+    "application/vnd.android.package-archive": "apk",
+    "application/java-archive": "jar", "application/x-msdownload": "exe",
+    "application/x-dosexec": "exe", "application/x-executable": "elf",
+    "application/x-pie-executable": "elf", "application/x-sharedlib": "so",
+    "application/x-mach-binary": "dylib", "application/java-vm": "class",
+    "application/x-archive": "a", "application/vnd.ms-outlook": "msg",
+    "application/x-msaccess": "mdb", "application/x-sqlite3": "sqlite",
+    "application/x-bittorrent": "torrent", "message/rfc822": "eml",
+    "application/pkcs12": "p12", "application/x-pem-file": "pem",
+    "application/pkix-cert": "cer", "application/x-java-keystore": "jks",
+    "application/vnd.ms-fontobject": "eot", "font/ttf": "ttf",
+    "font/otf": "otf", "font/woff": "woff", "font/woff2": "woff2",
+    "image/x-canon-cr2": "cr2", "image/x-nikon-nef": "nef",
+    "image/x-sony-arw": "arw", "image/x-adobe-dng": "dng",
+    "image/vnd.adobe.photoshop": "psd", "application/postscript": "ps",
+    "application/illustrator": "ai", "image/x-eps": "eps",
+    "image/vnd.dwg": "dwg", "application/acad": "dwg",
+    "application/x-indesign": "indd", "model/stl": "stl",
+    "model/gltf-binary": "glb", "model/gltf+json": "gltf",
+    "application/x-blender": "blend", "application/x-3ds": "3ds",
+    "application/x-fbx": "fbx", "application/x-vmdk": "vmdk",
+    "application/x-vdi": "vdi", "application/x-vhd": "vhd",
+    "application/x-vhdx": "vhdx", "application/x-qcow": "qcow2",
+    "application/vnd.oasis.opendocument.text": "odt",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+    "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/epub+zip": "epub", "application/msword": "doc",
+    "application/vnd.ms-excel": "xls", "application/vnd.ms-powerpoint": "ppt",
+    "application/rtf": "rtf", "text/rtf": "rtf",
+    "application/x-mobipocket-ebook": "mobi", "image/vnd.djvu": "djvu",
+    "application/x-nes-rom": "nes", "application/x-gameboy-advance-rom": "gba",
+    "application/x-nintendo-ds-rom": "nds", "text/calendar": "ics",
+    "text/vcard": "vcf", "application/x-subrip": "srt",
+    "text/vtt": "vtt", "image/heic": "heic", "image/heif": "heif",
+    "image/avif": "avif", "audio/x-ape": "ape", "audio/x-wma": "wma",
+    "audio/x-ms-wma": "wma", "audio/mp4": "m4a", "audio/aac": "aac",
+    "audio/aacp": "aac", "audio/midi": "mid", "audio/x-midi": "mid",
+    "audio/amr": "amr", "audio/opus": "opus", "audio/ogg": "ogg",
+    "audio/flac": "flac", "audio/wav": "wav", "audio/x-wav": "wav",
+    "audio/mpeg": "mp3", "video/mp4": "mp4", "video/quicktime": "mov",
+    "video/x-msvideo": "avi", "video/x-matroska": "mkv",
+    "video/webm": "webm", "video/x-ms-wmv": "wmv",
+    "video/x-ms-asf": "wmv", "video/x-flv": "flv", "video/mpeg": "mpg",
+    "video/mp2t": "ts", "video/3gpp": "3gp",
+    "application/vnd.rn-realmedia-vbr": "rmvb",
+}
+MIME_EXT.update({
+    "application/json": "json", "application/xml": "xml",
+    "application/javascript": "js", "image/svg+xml": "svg",
+    "application/x-msi": "msi", "application/x-raw-disk-image": "img",
+    "application/x-qemu-disk": "qcow2", "application/x-virtualbox-vdi": "vdi",
+    "application/x-virtualbox-vhd": "vhd", "application/x-vmdk": "vmdk",
+})
 # 默认班级(名单未写班级时用它)
 CLASS_FILE = os.path.join(DATA_DIR, ".class_default")
 DEFAULT_CLASS = "2026级信息安全班"
 # 文件夹专属命名模板: {"文件夹名": "班级 姓名 学号"} —— 覆盖全局模板
 FOLDER_TPL_FILE = os.path.join(DATA_DIR, ".folder_tpl.json")
+# 文件夹提交截止时间: {"文件夹名": "2026-11-08 23:59"} —— 精确到分钟
+FOLDER_DEADLINE_FILE = os.path.join(DATA_DIR, ".folder_deadline.json")
+# 文件夹允许的扩展名: {"文件夹名": [".png", ".jpg"]} —— 空/不存在 = 不限制
+FOLDER_EXT_FILE = os.path.join(DATA_DIR, ".folder_ext.json")
 # 文件夹创建年月: {"文件夹名": "YYYY-MM"} —— 建夹时写入, 不随里面的文件增删漂移
 FOLDER_META_FILE = os.path.join(DATA_DIR, ".folder_meta.json")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -35,10 +372,55 @@ ADMIN_TOKEN = open(TOKEN_FILE).read().strip()
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = None  # 服务端不限制大小
 
-def split_names(txt: str):
-    """名单文本按行解析为姓名列表(兼容旧格式, 仅取姓名)。
-    每行格式: 「姓名」或「姓名 学号」或「学号 姓名」, 学号自动剔除。"""
-    return [name for name, _ in parse_roster(txt)]
+def _req_cache(key: str, loader):
+    """同一次请求内同一个文件只真正读一次。
+    管理页渲染时 .folder_meta.json / .folder_deadline.json 会被每个文件夹
+    反复读几十上百遍, 缓存后只需 1 次。跨请求自动失效(挂在 flask.g 上),
+    不会有读到旧数据的问题; 返回深拷贝, 免得调用方保存时改到缓存。"""
+    if not has_request_context():
+        return loader()
+    cache = getattr(g, "_load_cache", None)
+    if cache is None:
+        cache = {}
+        g._load_cache = cache
+    if key not in cache:
+        cache[key] = loader()
+    return copy.deepcopy(cache[key])
+
+def _req_cache_clear():
+    """任何写操作之后清空, 保证同一次请求里随后读到的是新值"""
+    if not has_request_context():
+        return
+    cache = getattr(g, "_load_cache", None)
+    if cache:
+        cache.clear()
+
+@app.errorhandler(401)
+def _need_login(e):
+    """没登录时: 管理页跳到登录页, API 返回 JSON(前端另作处理)"""
+    p = request.path or ""
+    if p.startswith("/api/"):
+        return Response(json.dumps({"ok": False,
+                                    "error": {"code": "unauthorized", "message": "请先登录"}},
+                                   ensure_ascii=False), status=401, mimetype="application/json")
+    if p.startswith("/admin"):
+        nxt = request.full_path.rstrip("?")
+        return redirect("/admin/login?next=" + quote(nxt))
+    return e
+
+@app.errorhandler(400)
+@app.errorhandler(403)
+def _json_reject(e):
+    """上传接口的拒绝原因用 JSON 返回, 前端弹窗才能给出精确文案
+    (不然浏览器会拿 Flask 的 HTML 错误页, 带出 '400 Bad Request' 前缀)"""
+    p = request.path or ""
+    if p.startswith("/upload") or p.startswith("/api/"):
+        msg = getattr(e, "description", "") or str(e)
+        return Response(json.dumps({"status": "error", "message": msg},
+                                   ensure_ascii=False),
+                        status=getattr(e, "code", 400),
+                        mimetype="application/json")
+    return e
 
 def parse_roster_full(txt: str):
     """名单文本按行解析为 [(姓名, 学号, 班级), ...]; 学号/班级可为 ''(未提供)。
@@ -153,7 +535,7 @@ def _clamp(v, lo, hi, default):
 
 DEFAULT_CONFIG = {"recognize": True, "normalize": True,
                   "template": "学号 姓名",
-                  "max_mb": 200, "max_files": 20}
+                  "max_mb": 200}
 TPL_KEYWORDS = ("班级", "姓名", "学号", "文件名称", "日期")
 
 def load_config():
@@ -170,8 +552,6 @@ def load_config():
                 cfg["template"] = data["template"]
             if "max_mb" in data:
                 cfg["max_mb"] = _clamp(data["max_mb"], 10, 5000, cfg["max_mb"])
-            if "max_files" in data:
-                cfg["max_files"] = _clamp(data["max_files"], 1, 999, cfg["max_files"])
     except (OSError, ValueError):
         pass
     return cfg
@@ -181,8 +561,7 @@ def save_config(cfg):
         json.dump({"recognize": bool(cfg.get("recognize")),
                    "normalize": bool(cfg.get("normalize")),
                    "template": str(cfg.get("template") or DEFAULT_CONFIG["template"]),
-                   "max_mb": _clamp(cfg.get("max_mb"), 10, 5000, DEFAULT_CONFIG["max_mb"]),
-                   "max_files": _clamp(cfg.get("max_files"), 1, 999, DEFAULT_CONFIG["max_files"])},
+                   "max_mb": _clamp(cfg.get("max_mb"), 10, 5000, DEFAULT_CONFIG["max_mb"])},
                   f, ensure_ascii=False)
 
 def load_exempt() -> dict:
@@ -217,11 +596,14 @@ def today_str() -> str:
 def render_template(tpl: str, rname: str, sid: str, stem: str,
                     cls: str = "") -> str:
     """把模板里的五个关键字替换为实际值, 其余字符(连接符号)原样保留。
-    例: 模板「班级 姓名 学号」+ 2026级信息安全班/张三/17 → 「2026级信息安全班 张三 17」"""
-    out = tpl
-    for k, v in (("班级", cls), ("文件名称", stem), ("姓名", rname),
-                 ("学号", sid), ("日期", today_str())):
-        out = out.replace(k, v or "")
+    例: 模板「班级 姓名 学号」+ 2026级信息安全班/张三/17 → 「2026级信息安全班 张三 17」
+
+    必须单遍替换: 原来的 out.replace 串行替换会让"替换进去的值"再被后面的关键字扫一遍,
+    例如模板「文件名称」+ 主名「我的姓名表」会变成「我的张三表」(姓名被吃),
+    主名「学号」会整个变成学号。正则里长关键字在前, 防止「文件名称」被「姓名」拆开。"""
+    kw = {"班级": cls, "文件名称": stem, "姓名": rname,
+          "学号": sid, "日期": today_str()}
+    out = re.sub(r"文件名称|班级|姓名|学号|日期", lambda m: kw[m.group(0)] or "", tpl)
     return re.sub(r"\s{2,}", " ", out).strip()
 
 def template_valid(tpl: str) -> bool:
@@ -231,7 +613,11 @@ def template_valid(tpl: str) -> bool:
     return not re.search(r'[\\/:*?"<>|\r\n\t]', tpl)
 
 # ---------- 文件夹专属命名模板 ----------
-def load_folder_tpls() -> dict:
+def load_folder_tpls():
+    """（带请求内缓存, 见 _req_cache）"""
+    return _req_cache("tpls", _read_folder_tpls)
+
+def _read_folder_tpls() -> dict:
     """{文件夹名: 模板}; 只保留合法模板"""
     try:
         data = json.load(open(FOLDER_TPL_FILE, encoding="utf-8"))
@@ -244,10 +630,510 @@ def load_folder_tpls() -> dict:
 
 def save_folder_tpls(d: dict):
     """原子写入"""
+    _req_cache_clear()
     tmp = FOLDER_TPL_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
     os.replace(tmp, FOLDER_TPL_FILE)
+
+def normalize_md(raw: str) -> str:
+    """把 11.30 / 11-30 / 11/30 / 11月30日 统一成 11.30; 非法返回空串"""
+    s = (raw or "").strip().replace("月", ".").replace("日", "")
+    s = s.replace("／", ".").replace("/", ".").replace("-", ".").replace("．", ".")
+    s = re.sub(r"\s+", "", s)
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", s)
+    if not m:
+        return ""
+    mo, day = int(m.group(1)), int(m.group(2))
+    if not (1 <= mo <= 12):
+        return ""
+    if not (1 <= day <= calendar.monthrange(2000, mo)[1]):
+        return ""
+    return f"{mo}.{day}"
+
+def _deadline_year(folder: str, mo: int) -> int:
+    """截止年份取建夹年份; 若截止月份早于建夹月份, 算下一年"""
+    ym = folder_ym(folder)
+    if ym and len(ym) >= 7:
+        try:
+            y, fm = int(ym[:4]), int(ym[5:7])
+            return y + (1 if mo < fm else 0)
+        except ValueError:
+            pass
+    return datetime.now().year
+
+def resolve_deadline(folder: str, raw: str):
+    """'2026-11-08 23:59' / '2026-11-08' / 旧 '11.30' -> datetime; 非法返回 None"""
+    s = (raw or "").strip().replace("T", " ")
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?)?", s)
+    if m:
+        y, mo, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh = int(m.group(4)) if m.group(4) is not None else 23
+        mi = int(m.group(5)) if m.group(5) is not None else 59
+        try:
+            return datetime(y, mo, day, hh, mi, 0)
+        except ValueError:
+            return None
+    md = normalize_md(s)
+    if not md:
+        return None
+    mo, day = (int(x) for x in md.split("."))
+    try:
+        return datetime(_deadline_year(folder, mo), mo, day, 23, 59, 0)
+    except ValueError:
+        return None
+
+def load_folder_deadlines():
+    """（带请求内缓存, 见 _req_cache）"""
+    return _req_cache("deadlines", _read_folder_deadlines)
+
+def _read_folder_deadlines() -> dict:
+    """{文件夹名: 'YYYY-MM-DD HH:MM'}; 兼容旧的 'YYYY-MM-DD' / '月.日'"""
+    try:
+        data = json.load(open(FOLDER_DEADLINE_FILE, encoding="utf-8"))
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                folder = str(k).strip()
+                dt = resolve_deadline(folder, str(v).strip())
+                if dt:
+                    out[folder] = dt.strftime("%Y-%m-%d %H:%M")
+            return out
+    except (OSError, ValueError):
+        pass
+    return {}
+
+def save_folder_deadlines(d: dict):
+    """原子写入"""
+    _req_cache_clear()
+    tmp = FOLDER_DEADLINE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, FOLDER_DEADLINE_FILE)
+
+def deadline_md(folder: str) -> str:
+    """该文件夹的截止文本(月.日 时:分); 没设置为空串"""
+    s = load_folder_deadlines().get((folder or "").strip(), "")
+    if not s:
+        return ""
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d %H:%M")
+        return f"{dt.month}.{dt.day} {dt:%H:%M}"
+    except ValueError:
+        return ""
+
+def deadline_text(iso: str) -> str:
+    """'2026-11-30 18:00' -> '2026年11月30日 18:00'; 解析失败就原样返回"""
+    try:
+        day, tm = (iso or "").split(" ", 1)
+        y, m, d = day.split("-")
+        return f"{y}年{int(m)}月{int(d)}日 {tm}"
+    except (ValueError, AttributeError):
+        return iso or ""
+
+def deadline_dt(folder: str):
+    """该文件夹截止时刻; 没设置为 None"""
+    s = load_folder_deadlines().get((folder or "").strip(), "")
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+def deadline_ts(folder: str) -> int:
+    """截止时刻的毫秒时间戳; 没设置为 0"""
+    dt = deadline_dt(folder)
+    return int(dt.timestamp() * 1000) if dt else 0
+
+def folder_closed(folder: str) -> bool:
+    """是否已过截止时刻"""
+    dt = deadline_dt(folder)
+    return bool(dt and datetime.now() > dt)
+
+def normalize_exts(raw: str):
+    """把 '.png,.jpg' 规范化成 ['.png', '.jpg']; 非法返回 ([], 原因)"""
+    s = (raw or "").strip().replace("，", ",").replace("；", ",").replace(";", ",")
+    parts = [x for x in re.split(r"[,\s]+", s) if x]
+    out = []
+    for p in parts:
+        p = p.strip().lower()
+        if not p.startswith("."):
+            return [], "每个格式都必须以 . 开头，例如 .png,.pdf"
+        e = p[1:]
+        if not re.fullmatch(r"[a-z0-9]+", e):
+            return [], "扩展名只能包含字母和数字，例如 .png"
+        if e in BLOCKED_EXT:
+            return [], "不能放行危险扩展名 ." + e
+        if p not in out:
+            out.append(p)
+    return out, ""
+
+def load_folder_exts():
+    """（带请求内缓存, 见 _req_cache）"""
+    return _req_cache("exts", _read_folder_exts)
+
+def _read_folder_exts() -> dict:
+    """{文件夹名: ['.png', ...]}; 没有配置/配置为空 = 不限制"""
+    try:
+        data = json.load(open(FOLDER_EXT_FILE, encoding="utf-8"))
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                raw = ",".join(str(x) for x in v) if isinstance(v, list) else str(v)
+                exts, _err = normalize_exts(raw)
+                if exts:
+                    out[str(k).strip()] = exts
+            return out
+    except (OSError, ValueError):
+        pass
+    return {}
+
+def save_folder_exts(d: dict):
+    """原子写入"""
+    _req_cache_clear()
+    tmp = FOLDER_EXT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, FOLDER_EXT_FILE)
+
+def exts_text(folder: str) -> str:
+    """.png,.jpg 形式的文本; 不限制返回空串"""
+    return ",".join(load_folder_exts().get((folder or "").strip(), []))
+
+def ext_allowed(folder: str, filename: str) -> bool:
+    """该文件夹是否允许这个扩展名; 未配置 = 全部允许"""
+    exts = load_folder_exts().get((folder or "").strip(), [])
+    if not exts:
+        return True
+    return os.path.splitext(filename or "")[1].lower() in exts
+
+def ext_reject_msg(exts, cur_ext: str) -> str:
+    """扩展名不在允许列表时的提示(与前端 extRejectMsg 保持一致)"""
+    allowed = "/".join("." + str(x).lstrip(".") for x in exts)
+    cur = ("." + str(cur_ext).lstrip(".")) if cur_ext else "（没有扩展名）"
+    return ("当前文件夹仅支持以下扩展名『" + allowed + "』，"
+            "你上传的文件扩展名为『" + cur + "』，不合法。\n"
+            "修改扩展名请勿直接将文件重命名修改，应该使用特定的工具进行修改文件格式。"
+            "直接使用重命名修改扩展名是无效的。")
+
+def illegal_files(folder: str):
+    """当前文件夹内扩展名不符合限制的文件: [(文件名, 字节数)]"""
+    folder = (folder or "").strip()
+    exts = load_folder_exts().get(folder, [])
+    if not folder or not exts:
+        return []
+    path = os.path.join(UPLOAD_DIR, folder)
+    if not os.path.isdir(path):
+        return []
+    out = []
+    for fn in os.listdir(path):
+        fp = os.path.join(path, fn)
+        if fn.startswith(".") or not os.path.isfile(fp):
+            continue
+        if os.path.splitext(fn)[1].lower() not in exts:
+            try:
+                sz = os.path.getsize(fp)
+            except OSError:
+                sz = 0
+            out.append((fn, sz))
+    return sorted(out, key=lambda x: x[0].lower())
+
+def read_upload_head(f, n: int = 40000) -> bytes:
+    """读取上传文件头部用于十六进制校验, 读完复位到开头"""
+    try:
+        f.seek(0)
+        head = f.read(n)
+    except Exception:
+        head = b""
+    try:
+        f.seek(0)
+    except Exception:
+        pass
+    return head or b""
+
+def content_reject_msg(real: str, claimed: str) -> str:
+    """真实格式与扩展名不符时的提示; 文件没有扩展名时单独说明(否则会显示成『.』)"""
+    if not claimed:
+        return ("这个文件没有扩展名，无法确认它是什么格式。"
+                "请用相应软件另存/导出成正常格式（例如 .pdf、.docx、.jpg）后再上传。")
+    return (f"你上传的文件的真实文件格式是『.{real}』，而不是『.{claimed}』，"
+            "手动修改文件扩展名是无效的，请检测文件格式")
+
+def read_upload_tail(f, n: int = 2048) -> bytes:
+    """读取文件尾部(DMG/VHD 等签名在尾部), 读完复位"""
+    try:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - n))
+        data = f.read(n)
+        f.seek(0)
+        return data or b""
+    except Exception:
+        try:
+            f.seek(0)
+        except Exception:
+            pass
+        return b""
+
+def mime_to_format(mime: str):
+    """libmagic MIME -> (真实扩展名, 允许的扩展名集合)"""
+    mime = (mime or "").split(";")[0].strip().lower()
+    if not mime or mime in ("application/octet-stream", "binary/octet-stream"):
+        return None
+    if mime in ("inode/x-empty", "application/x-empty"):
+        return ("txt", TEXT_EXTS)
+    if mime in ("application/zip", "application/x-zip-compressed", "application/x-zip"):
+        return ("zip", FAMILY_ALIASES["zip"])
+    if mime in ("application/x-ole-storage", "application/cdfv2", "application/cdfv2-corrupt"):
+        return None
+    if mime.startswith("text/"):
+        if mime == "text/html":
+            return ("html", {"html", "htm"})
+        if mime == "text/xml":
+            return ("xml", FAMILY_ALIASES["xml"])
+        if mime == "text/calendar":
+            return ("ics", {"ics"})
+        if mime == "text/vcard":
+            return ("vcf", {"vcf"})
+        ext = MIME_EXT.get(mime)
+        if not ext:
+            g = mimetypes.guess_extension(mime, strict=False)
+            ext = g.lstrip(".") if g else "txt"
+        ext = EXT_CANON.get(ext, ext)
+        if ext in TEXT_EXTS:
+            return (ext, TEXT_EXTS)
+        return (ext, FAMILY_ALIASES.get(ext, {ext}))
+    ext = MIME_EXT.get(mime)
+    if not ext:
+        g = mimetypes.guess_extension(mime, strict=False)
+        ext = g.lstrip(".") if g else ""
+    if not ext:
+        return None
+    ext = EXT_CANON.get(ext, ext)
+    return (ext, FAMILY_ALIASES.get(ext, {ext}))
+
+def _utf16_without_bom(b: bytes) -> bool:
+    """无 BOM 的 UTF-16 文本探测: 按 UTF-16 解码后基本全是可打印字符才算。
+    只用来兜住「没有 BOM 的 UTF-16 记事本文件」, 随机二进制解出来大多不可打印, 会被否掉。"""
+    if len(b) < 4 or len(b) % 2:
+        return False
+    for enc in ("utf-16-le", "utf-16-be"):
+        try:
+            s = b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        s = s.replace("\ufeff", "")
+        if not s:
+            continue
+        good = sum(1 for ch in s if ch.isprintable() or ch.isspace())
+        if good / len(s) >= 0.97:
+            return True
+    return False
+
+def _looks_text(head: bytes) -> bool:
+    b = (head or b"")[:8192]
+    if not b:
+        return True
+    if b.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if b"\x00" in b:
+        return _utf16_without_bom(b)
+    try:
+        b.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        try:
+            b.decode("gbk")
+            return True
+        except UnicodeDecodeError:
+            return False
+
+def classify_text(head: bytes) -> str:
+    low = (head or b"")[:4096].lstrip().lower()
+    if b"<fictionbook" in low:
+        return "fb2"
+    if b"<collada" in low:
+        return "dae"
+    if b"<svg" in low:
+        return "svg"
+    if b"<?xml" in low:
+        return "xml"
+    if b"<!doctype html" in low or b"<html" in low:
+        return "html"
+    if b"begin:vcard" in low:
+        return "vcf"
+    if b"begin:vcalendar" in low:
+        return "ics"
+    if b"[internetshortcut]" in low:
+        return "url"
+    if b"[desktop entry]" in low:
+        return "desktop"
+    if b"d8:announce" in low or b"d4:info" in low:
+        return "torrent"
+    if b"iso-10303-21" in low:
+        return "step"
+    if b"webvtt" in low:
+        return "vtt"
+    if low.startswith(b"from "):
+        return "mbox"
+    if low.startswith(b"{\\rtf"):
+        return "rtf"
+    if b"section" in low and b"header" in low and b"0" in low[:8]:
+        return "dxf"
+    return "txt"
+
+def detect_zip(f):
+    """ZIP 容器细分: docx/xlsx/pptx/odt/ods/odp/epub/cbz/pages/..."""
+    names = set()
+    mimetype = ""
+    try:
+        f.seek(0)
+        with zipfile.ZipFile(f) as z:
+            names = set(z.namelist())
+            if "mimetype" in names:
+                try:
+                    mimetype = z.read("mimetype")[:120].decode("ascii", "ignore").strip().lower()
+                except Exception:
+                    mimetype = ""
+    except Exception:
+        names = set()
+    finally:
+        try:
+            f.seek(0)
+        except Exception:
+            pass
+    n = [x.lower() for x in names]
+    if mimetype == "application/epub+zip":
+        return ("epub", {"epub"})
+    if mimetype == "application/vnd.oasis.opendocument.text":
+        return ("odt", {"odt"})
+    if mimetype == "application/vnd.oasis.opendocument.spreadsheet":
+        return ("ods", {"ods"})
+    if mimetype == "application/vnd.oasis.opendocument.presentation":
+        return ("odp", {"odp"})
+    if any(x.startswith("word/") for x in n) or "word/document.xml" in n:
+        return ("docx", {"docx"})
+    if any(x.startswith("xl/") for x in n):
+        return ("xlsx", {"xlsx"})
+    if any(x.startswith("ppt/") for x in n):
+        return ("pptx", {"pptx"})
+    if any(x.startswith("index/tables/") for x in n):
+        return ("numbers", {"numbers", "zip"})
+    if any(x.startswith("index/slide") for x in n):
+        return ("key", {"key"})
+    if "index/document.iwa" in n:
+        return ("pages", {"pages", "zip"})
+    if "document.json" in n and "meta.json" in n:
+        return ("sketch", {"sketch", "zip"})
+    if "manifest" in n and any(x.startswith("resources/") for x in n):
+        return ("xd", {"xd", "zip"})
+    if "androidmanifest.xml" in n:
+        return ("apk", {"apk"})
+    if "bundleconfig.pb" in n:
+        return ("aab", {"aab"})
+    if any(x.startswith("payload/") for x in n):
+        return ("ipa", {"ipa"})
+    if "meta-inf/manifest.mf" in n and any(x.endswith(".class") for x in n):
+        return ("jar", {"jar"})
+    if "meta-inf/container.xml" in n or any(x.startswith("oebps/") for x in n):
+        return ("epub", {"epub"})
+    img = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff")
+    if n and all(x.endswith(img) for x in n):
+        return ("cbz", {"cbz", "zip"})
+    return ("zip", FAMILY_ALIASES["zip"])
+
+def detect_ole(head: bytes, tail: bytes):
+    data = (head or b"") + (tail or b"")
+    if b"WordDocument" in data:
+        return ("doc", {"doc", "wps"})
+    if b"Workbook" in data or b"Book" in data:
+        return ("xls", {"xls", "et"})
+    if b"PowerPoint Document" in data:
+        return ("ppt", {"ppt", "dps"})
+    if b"__substg1.0_" in data or b"Outlook" in data:
+        return ("msg", {"msg"})
+    return ("doc", {"doc", "xls", "ppt", "wps", "et", "dps", "msg", "msi"})
+
+def detect_ftyp(head: bytes):
+    brand = (head or b"")[8:12]
+    if brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+        return ("heic", {"heic", "heif"})
+    if brand in (b"avif", b"avis"):
+        return ("avif", {"avif"})
+    if brand == b"M4A ":
+        return ("m4a", _FTYP)
+    if brand in (b"3gp4", b"3gp5", b"3gp6", b"3gs6", b"3gs7"):
+        return ("3gp", _FTYP)
+    if brand == b"qt  ":
+        return ("mov", _FTYP)
+    return ("mp4", _FTYP)
+
+def detect_riff(head: bytes):
+    typ = (head or b"")[8:12]
+    if typ == b"WEBP":
+        return ("webp", {"webp"})
+    if typ == b"WAVE":
+        return ("wav", {"wav"})
+    if typ == b"AVI ":
+        return ("avi", {"avi"})
+    if (head or b"")[8:11] == b"CDR":
+        return ("cdr", {"cdr"})
+    return ("riff", {"avi", "wav", "webp", "cdr"})
+
+def detect_format(f, head: bytes, tail: bytes):
+    if (head or b"")[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return detect_zip(f)
+    if (head or b"").startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return detect_ole(head, tail)
+    if b"%PDF-" in (head or b"")[:1024]:
+        return ("pdf", {"pdf", "ai"})
+    if (head or b"").startswith(b"!BDN"):
+        return ("pst", {"pst", "ost"})
+    if (head or b"")[:2] == b"BM" and len(head) >= 14 and head[6:10] == b"\x00\x00\x00\x00":
+        return ("bmp", {"bmp"})
+    if (head or b"").startswith(b"MSCF"):
+        return ("cab", {"cab"})
+    if (head or b"")[4:8] == b"ftyp":
+        return detect_ftyp(head)
+    if (head or b"")[:4] == b"RIFF":
+        return detect_riff(head)
+    if (head or b"")[:4] in (b"II*\x00", b"MM\x00*"):
+        return ("tif", _TIFF)
+    if len(head or b"") >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+        return ("ts", {"ts", "mts"})
+    if _libmagic:
+        try:
+            got = mime_to_format(_libmagic.from_buffer(head, mime=True))
+            if got:
+                return got
+        except Exception:
+            pass
+    for ext, rules in MAGIC_RULES.items():
+        if any((head or b"")[off:off + len(sig)] == sig for off, sig in rules):
+            e = EXT_CANON.get(ext, ext)
+            return (e, FAMILY_ALIASES.get(e, {e}))
+    if b"koly" in (tail or b""):
+        return ("dmg", {"dmg"})
+    if b"conectix" in (tail or b""):
+        return ("vhd", {"vhd"})
+    if _looks_text(head):
+        real = classify_text(head)
+        return (real, TEXT_EXTS if real == "txt" else FAMILY_ALIASES.get(real, {real}))
+    return ("bin", OPAQUE_EXTS)
+
+def validate_content(f, claimed: str):
+    """返回 (是否匹配, 真实扩展名)"""
+    claimed = (claimed or "").lower()
+    head = read_upload_head(f, 1048576)
+    tail = read_upload_tail(f, 2048)
+    real, family = detect_format(f, head, tail)
+    if real == "bin":
+        return (claimed in OPAQUE_EXTS, "bin")
+    return (claimed in family, real)
+
 
 def tpl_for(folder: str) -> str:
     """该文件夹实际生效的模板: 文件夹专属 > 全局默认"""
@@ -346,11 +1232,40 @@ def recognize_student(fn: str, pairs):
     与核对功能同源(共用 identify): 学号优先 → 姓名最长匹配 → 旧规则兜底。"""
     return identify(fn, pairs)
 
-def student_files_in(target_dir: str, fn: str, pairs):
-    """target_dir 内与 fn 同名(去后缀, 不区分大小写)或属于同一同学的所有文件路径。
-    替换时用: 同一个人的旧文件、以及同名不同后缀的文件都要清掉。"""
-    who, _ = recognize_student(fn, pairs)
-    stem = os.path.splitext(fn)[0].strip().lower()
+def identity_of(fn: str, pairs, chosen: str = ""):
+    """上传人身份: 前端「你是谁？」确认的姓名优先, 否则按文件名识别。
+    返回 (姓名, 学号) 或 None; 只认名单里带学号的人。"""
+    if chosen:
+        hit = [(n, s) for n, s in pairs if n == chosen and s]
+        if len(hit) == 1:
+            return hit[0]
+    who, _why = recognize_student(fn, pairs)
+    return who
+
+def canonical_stem(fn: str, folder: str, pairs, chosen: str = "") -> str:
+    """按模板把文件名格式化后的主名(不含扩展名), 用于「先格式化再比较」。
+    识别不出身份时退回规范化后的原始主名(去 (n)、统一空白/大小写)。"""
+    def plain(s):
+        s = re.sub(r"\(\s*\d+\s*\)\s*$", "", s or "").strip().lower()
+        return re.sub(r"\s+", " ", s)
+    stem = os.path.splitext(fn or "")[0].strip()
+    who = identity_of(fn, pairs, chosen)
+    if not who:
+        return plain(stem)
+    rname, sid = who
+    try:
+        return plain(render_template(tpl_for(folder), rname, sid, stem,
+                                     class_of(rname)))
+    except Exception:
+        return plain(stem)
+
+def student_files_in(target_dir: str, fn: str, pairs, chosen: str = ""):
+    """target_dir 内与本次上传属于同一上传人的所有文件路径。
+    优先按身份比较; 没有身份时按「格式化后的文件名」比较。"""
+    who = identity_of(fn, pairs, chosen)
+    folder = ("" if os.path.abspath(target_dir) == os.path.abspath(UPLOAD_DIR)
+              else os.path.basename(target_dir))
+    key = canonical_stem(fn, folder, pairs, chosen)
     out = []
     if not os.path.isdir(target_dir):
         return out
@@ -358,12 +1273,11 @@ def student_files_in(target_dir: str, fn: str, pairs):
         fp = os.path.join(target_dir, f)
         if not os.path.isfile(fp):
             continue
-        same_stem = os.path.splitext(f)[0].strip().lower() == stem
-        same_person = False
-        if who:
-            w2, _ = recognize_student(f, pairs)
-            same_person = (w2 == who)
-        if same_stem or same_person:
+        w2, _why = recognize_student(f, pairs)
+        if who and w2 == who:
+            out.append(fp)
+            continue
+        if key and canonical_stem(f, folder, pairs) == key:
             out.append(fp)
     return out
 
@@ -434,9 +1348,18 @@ def auto_normalize(target_dir: str, name: str, chosen: str = ""):
         return new
     return name
 
+def _admin_session() -> str:
+    """登录凭证: 用管理令牌派生的 HMAC, Cookie 里不放明文令牌, 重启也不会失效"""
+    return hmac.new(ADMIN_TOKEN.encode("utf-8"), b"homework-admin-session",
+                    hashlib.sha256).hexdigest()
+
 def is_admin():
-    # request.values 同时覆盖 URL 参数和表单字段, 兼容 GET 链接与 POST 表单
-    return request.values.get("token", "") == ADMIN_TOKEN
+    """Cookie(HttpOnly) 优先; 旧链接/表单里的 token 继续兼容, 不会让收藏夹失效"""
+    cv = request.cookies.get("hw_admin", "")
+    if cv and hmac.compare_digest(cv, _admin_session()):
+        return True
+    tok = request.values.get("token", "") or request.headers.get("X-Token", "")
+    return bool(tok and hmac.compare_digest(tok, ADMIN_TOKEN))
 
 def safe_name(name: str) -> str:
     name = os.path.basename(name or "file")
@@ -449,6 +1372,10 @@ def fmt_sz(sz: int) -> str:
     return f"{sz / 1024:.0f} KB"
 
 def list_folders():
+    """（带请求内缓存, 见 _req_cache）"""
+    return _req_cache("folders", _read_folders)
+
+def _read_folders():
     """自定义文件夹 = uploads/ 下一级子目录(根目录视为'未分类', 不在此列)"""
     return sorted(d for d in os.listdir(UPLOAD_DIR)
                   if os.path.isdir(os.path.join(UPLOAD_DIR, d))
@@ -466,7 +1393,11 @@ def default_folder() -> str:
             return 0
     return max(fs, key=_mt)
 
-def load_folder_meta() -> dict:
+def load_folder_meta():
+    """（带请求内缓存, 见 _req_cache）"""
+    return _req_cache("meta", _read_folder_meta)
+
+def _read_folder_meta() -> dict:
     """{文件夹名: 'YYYY-MM'}; 建文件夹时写入, 之后不随内部文件增删变化"""
     try:
         data = json.load(open(FOLDER_META_FILE, encoding="utf-8"))
@@ -479,6 +1410,7 @@ def load_folder_meta() -> dict:
 
 def save_folder_meta(d: dict):
     """原子写入"""
+    _req_cache_clear()
     tmp = FOLDER_META_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1, sort_keys=True)
@@ -491,16 +1423,50 @@ def set_folder_meta(name: str, ym: str = ""):
     save_folder_meta(d)
 
 def drop_folder_meta(name: str):
+    _req_cache_clear()
     d = load_folder_meta()
     if d.pop(name, None) is not None:
         save_folder_meta(d)
 
 def rename_folder_meta(old: str, new: str):
     """文件夹改名时把记录一起搬过去"""
+    _req_cache_clear()
     d = load_folder_meta()
     if old in d:
         d[new] = d.pop(old)
         save_folder_meta(d)
+
+def move_folder_rules(old: str, new: str):
+    """文件夹改名时, 命名模板/截止时间/格式限制一起搬过去"""
+    _req_cache_clear()
+    tpls = load_folder_tpls()
+    if old in tpls:
+        tpls[new] = tpls.pop(old)
+        save_folder_tpls(tpls)
+    dls = load_folder_deadlines()
+    if old in dls:
+        dls[new] = dls.pop(old)
+        save_folder_deadlines(dls)
+    exts = load_folder_exts()
+    if old in exts:
+        exts[new] = exts.pop(old)
+        save_folder_exts(exts)
+
+def drop_folder_rules(name: str):
+    """删除文件夹时, 清掉它的命名模板/截止时间/格式限制"""
+    _req_cache_clear()
+    tpls = load_folder_tpls()
+    if name in tpls:
+        tpls.pop(name)
+        save_folder_tpls(tpls)
+    dls = load_folder_deadlines()
+    if name in dls:
+        dls.pop(name)
+        save_folder_deadlines(dls)
+    exts = load_folder_exts()
+    if name in exts:
+        exts.pop(name)
+        save_folder_exts(exts)
 
 def folder_ym(name: str) -> str:
     """文件夹所属年月 'YYYY-MM'。
@@ -576,9 +1542,17 @@ body{min-height:100vh;font-family:system-ui,-apple-system,"PingFang SC","Microso
  background:linear-gradient(160deg,#dce9fb 0%,#e9e4fb 45%,#d8f0f7 100%);
  background-attachment:fixed;color:#243049;position:relative;overflow-x:hidden}
 .orb{position:fixed;border-radius:50%;filter:blur(70px);opacity:.55;z-index:0;pointer-events:none}
+/* 背景纹路: 校徽线稿, 由 GLASS_CSS 统一提供, 所有页面生效; z-index:0 位于内容之下 */
+body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;
+ background-image:url(/pattern.svg);background-size:270px 270px;background-repeat:repeat;
+ opacity:.075;
+ -webkit-mask-image:linear-gradient(180deg,transparent 0,rgba(0,0,0,.3) 7%,#000 18%,#000 82%,rgba(0,0,0,.3) 93%,transparent 100%);
+ mask-image:linear-gradient(180deg,transparent 0,rgba(0,0,0,.3) 7%,#000 18%,#000 82%,rgba(0,0,0,.3) 93%,transparent 100%)}
+@media(max-width:640px){body::before{background-size:205px 205px;opacity:.065}}
 .orb.a{width:340px;height:340px;background:#8ab4ff;top:-90px;left:-90px}
 .orb.b{width:300px;height:300px;background:#c39bff;bottom:-80px;right:-70px}
 .orb.c{width:230px;height:230px;background:#7fe3ff;top:38%;right:10%}
+
 .glass{background:rgba(255,255,255,.55);
  backdrop-filter:blur(18px) saturate(180%);-webkit-backdrop-filter:blur(18px) saturate(180%);
  border:1px solid rgba(255,255,255,.72);border-radius:20px;
@@ -631,26 +1605,66 @@ input[type=date]:focus,select:focus{border-color:rgba(90,124,255,.8);box-shadow:
 INDEX_TPL = ("<!doctype html><html lang=zh><meta charset=utf-8>\n"
 "<meta name=viewport content=\"width=device-width,initial-scale=1\">\n"
 "<title>作业提交</title><style>" + GLASS_CSS + """
-body{display:flex;align-items:center;justify-content:center;padding:24px}
-.wrap{position:relative;z-index:1;width:100%;max-width:540px}
-h1{font-size:34px;font-weight:800;text-align:center;margin-bottom:8px;
+body{display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
+ padding:0;min-height:100vh}
+.wrap{position:relative;z-index:1;width:100%;box-sizing:border-box;padding:0 20px;
+ margin:auto 0;   /* auto 上下: 内容不满屏时垂直居中, 满屏时自动退回 0 */
+ max-width:clamp(540px,62vw,680px)}   /* 手机 540 封顶, 宽屏自动放宽到 680, 不用媒体查询 */
+/* 页头: 校徽+班级一行, 下面一条极浅的分隔线, 线下方是管理员/你是谁两个按钮 */
+.sitehead{position:relative;z-index:2;width:100%;box-sizing:border-box;display:flex;
+ align-items:center;justify-content:space-between;gap:16px;padding:14px 22px 11px}
+.sitelink{display:flex;align-items:center;flex:0 0 auto;text-decoration:none;
+ border-radius:8px;transition:opacity .18s,transform .18s}
+.sitelink:hover{opacity:.78;transform:translateY(-1px)}
+.sitelink picture{display:flex;align-items:center}
+.sitelogo{height:58px;width:auto;display:block;filter:contrast(1.06) saturate(1.04)}
+.sitecls{flex:0 0 auto;font-size:13.5px;font-weight:700;letter-spacing:.6px;color:#4a5b78;
+ white-space:nowrap;padding:6px 13px;border-radius:99px;
+ background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.8)}
+/* 分隔线: 两端渐隐, 只有 1px, 不构成色块 */
+.siterule{width:100%;height:1px;border:0;
+ background:linear-gradient(90deg,rgba(122,138,163,0) 0%,rgba(122,138,163,.26) 12%,
+  rgba(122,138,163,.26) 88%,rgba(122,138,163,0) 100%)}
+.siteacts{width:100%;box-sizing:border-box;display:flex;align-items:center;
+ justify-content:space-between;gap:10px;padding:11px 22px 0}
+.siteacts .admbtn,.siteacts .whoami{position:static;top:auto;left:auto;right:auto;z-index:1;flex:0 0 auto}
+@media(max-width:800px){
+ .sitehead{padding:11px 14px 9px;gap:10px}
+ .sitelogo{height:42px}
+ .sitecls{font-size:12px;padding:5px 10px;letter-spacing:.2px}
+ .siteacts{padding:9px 14px 0}
+ .siteacts .admbtn,.siteacts .whoami{padding:6px 11px;font-size:12px}
+}
+h1{font-size:clamp(30px,3.4vw,38px);font-weight:800;text-align:center;margin-bottom:8px;
  background:linear-gradient(120deg,#2b3a67,#5b4b9e 55%,#1f6f8b);
  -webkit-background-clip:text;background-clip:text;color:transparent;
  filter:drop-shadow(0 2px 10px rgba(90,110,255,.25))}
-.sub{text-align:center;color:#5a6a81;font-size:14px;margin-bottom:18px}
+.sub{text-align:center;color:#5a6a81;font-size:clamp(14px,1.35vw,15px);margin-bottom:18px}
 .tool{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:13px 16px;margin-bottom:14px}
 .tool label{font-size:13px;color:#5a6a81;font-weight:600}
 .tool select{flex:1;min-width:110px;padding:9px 10px;font-size:14px}
 .tsel{display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0}
 .tsel label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .tsel select{min-width:0}
-.tsel-ym{flex:0 1 220px}
-.tsel-ym select{flex:1 1 0;min-width:66px}
+.tsel-ym{flex:0 0 auto}
+.tsel-ym select{flex:0 0 auto;min-width:86px;width:auto}
 .ymhint{display:none;font-size:12.5px;color:#8a97ab;margin:-6px 2px 12px}
 .ymhint.show{display:block}
-.beian{text-align:center;font-size:12px;line-height:2;color:#8a97ab;margin-top:16px;padding-bottom:6px}
-.beian a{color:inherit;text-decoration:none}
-.beian a:hover{text-decoration:underline;color:#5a6a81}
+.dlhint{display:none;align-items:center;gap:5px;font-size:12.5px;font-weight:600;
+ color:#9a5b00;background:rgba(255,193,79,.18);border:1px solid rgba(224,150,40,.30);
+ padding:4px 10px;border-radius:99px;white-space:nowrap}
+.dlhint.show{display:inline-flex}
+.dlhint.closed{color:#b42318;background:rgba(255,90,80,.14);border-color:rgba(200,50,40,.28)}
+.sitefoot{margin-top:28px;padding:15px 0 8px;border-top:1px solid rgba(122,138,163,.22);
+text-align:center;font-size:12px;line-height:1.95;color:#8a97ab;letter-spacing:.2px}
+.sitefoot .sfrow{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:7px}
+.sitefoot .sfrow+.sfrow{margin-top:3px}
+.sitefoot a{color:inherit;text-decoration:none;border-bottom:1px solid transparent;transition:color .18s,border-color .18s}
+.sitefoot a:hover{color:#5a6a81;border-bottom-color:rgba(90,106,129,.45)}
+.beianpol{display:inline-flex;align-items:center;gap:3px}
+.beianico{width:15px;height:16px;display:block;flex:0 0 auto}
+@media(max-width:600px){.beiansep{display:none}}   /* 窄屏两号各占一行, 不留下孤立的点 */
+@media(max-width:600px){.sitefoot{font-size:11.5px;margin-top:22px;padding-top:12px}}
 .drop{padding:38px 20px;text-align:center;cursor:pointer;transition:all .25s ease}
 .drop:hover{transform:translateY(-2px)}
 .drop.on{background:rgba(255,255,255,.72);transform:scale(1.02);
@@ -818,11 +1832,53 @@ h1{font-size:34px;font-weight:800;text-align:center;margin-bottom:8px;
  .surbtn{min-width:46px;padding:8px 11px;font-size:14.5px}
  .nmbtn{padding:9px 14px;font-size:14.5px}
 }
+/* 班级介绍弹窗 */
+.clsmask{position:fixed;inset:0;z-index:92;display:none;align-items:center;justify-content:center;
+ padding:20px;background:rgba(28,38,60,.38);
+ -webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px)}
+.clsmask.show{display:flex}
+.clsbox{position:relative;width:100%;max-width:520px;max-height:86vh;overflow-y:auto;
+ border-radius:22px;padding:26px 24px 22px;
+ background:rgba(255,255,255,.88);}   /* 比通用 .glass 更实, 保证长文可读 */
+.clsbox h3{font-size:20px;font-weight:800;color:#2b3a67;margin:0 0 4px}
+.clsbox .clssub{font-size:12.5px;color:#8a97ab;letter-spacing:.4px;margin:0 0 18px}
+.clsbox h4{font-size:14px;font-weight:700;color:#4a5b78;margin:18px 0 7px;
+ display:flex;align-items:center;gap:7px}
+.clsbox h4::before{content:'';width:3px;height:13px;border-radius:2px;
+ background:linear-gradient(180deg,#5a7cff,#8a5cff)}
+.clsbox p{font-size:14.5px;line-height:1.85;color:#3c4a63;margin:0 0 10px}
+.clsbox .clskw{font-size:13.5px;color:#5a6a81;line-height:1.9;
+ background:rgba(255,255,255,.5);border:1px solid rgba(255,255,255,.8);
+ border-radius:12px;padding:11px 13px;margin-top:4px}
+.clsclose{position:absolute;top:14px;right:14px;width:32px;height:32px;flex:0 0 auto;
+ display:flex;align-items:center;justify-content:center;border:none;cursor:pointer;
+ border-radius:10px;color:#63748e;background:rgba(120,140,180,.14);font-size:17px;
+ font-family:inherit;transition:.18s}
+.clsclose:hover{background:rgba(120,140,180,.28);color:#31405e}
+.sitecls{cursor:pointer;font-family:inherit;transition:.18s}
+.sitecls:hover{background:rgba(255,255,255,.85);color:#2b3a67}
+@media(max-width:600px){
+ .clsbox{padding:22px 18px 18px;max-height:84vh}
+ .clsbox h3{font-size:18px}
+ .clsbox p{font-size:14px;line-height:1.8}
+}
 __EMBED_CSS__
 </style>
 <div class="orb a"></div><div class="orb b"></div><div class="orb c"></div>
+<header class=sitehead>
+<a class=sitelink href="https://www.dali.edu.cn/" target="_blank" rel="noopener noreferrer" title="大理大学官网">
+ <picture>
+  <source media="(min-width:801px)" srcset="/logo-full.png">
+  <img class=sitelogo src="/logo.png" alt="大理大学">
+ </picture></a>
+<button type=button class=sitecls id=clsbtn title="查看班级介绍">2026级信息安全班</button>
+</header>
+<div class=siterule></div>
+<div class=siteacts>
 <button type=button class=admbtn id=admbtn title="管理员登录">
  <svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9" rx="2"/><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7"/></svg>管理员</button>
+<button type=button class=whoami id=whoami title="选择你是谁">你是谁？</button>
+</div>
 <div class=admmask id=admmask>
  <div class="glass admbox">
   <button type=button class=admback id=admback>
@@ -834,7 +1890,6 @@ __EMBED_CSS__
   <p class=admerr id=admerr></p>
  </div>
 </div>
-<button type=button class=whoami id=whoami title="选择你是谁">你是谁？</button>
 <div class=namemask id=namemask>
  <div class="glass namebox">
   <button type=button class=nmadmin id=nmadmin>
@@ -856,19 +1911,20 @@ __EMBED_CSS__
 </div>
 <div class=wrap>
 <h1>作业提交</h1>
-<p class=sub>支持一次选择多个文件 · 文档 / 表格 / 压缩包 / 图片</p>
+<p class=sub>一次上传 1 个文件 · 文档 / 表格 / 压缩包 / 图片</p>
 __ANNOUNCE__
 <div class="glass tool">
  <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=folder>__FOLDERS__</select></span>
  <span class="tsel tsel-ym"><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>年月</label><select id=fy title="按年份筛选文件夹">__YEARS__</select><select id=fm title="按月份筛选文件夹">__MONTHS__</select></span>
+ <span class=dlhint id=dlhint></span>
 </div>
 <p class=ymhint id=ymhint></p>
 <div class="glass drop" id=drop>
  <div class=ico><svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="url(#ig)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><defs><linearGradient id="ig" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#8a5cff"/></linearGradient></defs><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg></div>
- <b>点击选择文件（可多选）</b>
+ <b>__PICK_TITLE__</b>
  <small>__LIMIT_HINT__</small>
 </div>
-<input type=file id=pick accept="*/*" multiple>
+<input type=file id=pick accept="*/*"__MULTIPLE__>
 <div class="glass flist" id=flist></div>
 <div class="glass total" id=total>
  <div class=trow><span class=lbl>总体进度</span><span class=cnt id=tcnt></span></div>
@@ -882,15 +1938,30 @@ __ANNOUNCE__
 <p class=msg id=msg></p>
 __BEIAN__
 </div>
+<!--CLS_START-->
+<div class=clsmask id=clsmask>
+ <div class="glass clsbox">
+  <button type=button class=clsclose id=clsclose title="关闭">✕</button>
+  <h3>2026级信息安全班</h3>
+  <p class=clssub>大理大学 · 数学与计算机学院</p>
+  <h4>关于我们</h4>
+  <p>2026 年 9 月，49 位同学怀揣着对计算机与信息科学技术的兴趣和向往，从全国各地来到云南大理，组成这个班。</p>
+  <p>我们属于大理大学数学与计算机学院——学院办学始于 1978 年，现有数学与应用数学、计算机科学与技术、通信工程、信息安全四个本科专业。</p>
+  <h4>我们的专业 · 信息安全</h4>
+  <p>信息安全专业 2017 年开始招生，学制四年，授予工学学士学位。2022 年在云南省高校本科专业综合评价中排名第一。</p>
+  <p style="margin-bottom:6px">我们所学：</p>
+  <p class=clskw>程序设计基础、计算机网络、信息安全数学基础、网络攻防技术、网络安全协议、软件安全与漏洞分析、密码学、计算机取证技术。</p>
+ </div>
+</div>
+<!--CLS_END-->
 <div class=mask id=dupmask>
  <div class="glass dlg">
   <h3><svg class=svgico style="color:#b8860b" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5 2.8 20h18.4Z"/><path d="M12 10v4"/><path d="M12 17.2v.1"/></svg>检测到重复提交</h3>
-  <p class=dtext>文件夹「<b id=dupfolder></b>」里已经有同名（后缀可不同）或同一同学的文件：</p>
+  <p class=dtext id=duptext></p>
   <div class=duplist id=duplist></div>
-  <p class=dtext>是否用新上传的文件<b>替换原文件</b>？<br>如果你传错了文件夹，请点「取消」，检查后再传。</p>
   <div class=dlgbtns>
-   <button class=cta id=dupReplace>🔄 替换原文件</button>
-   <button class="btn danger" id=dupCancel>取消</button>
+   <button class=cta id=dupReplace>替换</button>
+   <button class="btn danger" id=dupCancel>取消上传</button>
   </div>
  </div>
 </div>
@@ -924,15 +1995,23 @@ const drop=document.getElementById('drop'),pick=document.getElementById('pick'),
  tbar=document.getElementById('tbar'),tcnt=document.getElementById('tcnt'),
  callBtn=document.getElementById('call'),clearBtn=document.getElementById('clear'),
  msg=document.getElementById('msg'),
- dupmask=document.getElementById('dupmask'),dupfolder=document.getElementById('dupfolder'),
+ dupmask=document.getElementById('dupmask'),duptext=document.getElementById('duptext'),
  duplist=document.getElementById('duplist'),dupReplace=document.getElementById('dupReplace'),
  dupCancel=document.getElementById('dupCancel'),
+ dupQ=[],dupBusy=false,
  smallmask=document.getElementById('smallmask'),smalllist=document.getElementById('smalllist'),
  smallOk=document.getElementById('smallOk'),smallCancel=document.getElementById('smallCancel'),
  whomask=document.getElementById('whomask'),whotext=document.getElementById('whotext'),
  whofile=document.getElementById('whofile'),whopick=document.getElementById('whopick'),
  whonone=document.getElementById('whonone');
-const MAX_MB=__MAX_MB__, MAX_FILES=__MAX_FILES__, MAX_CONC=3, ADMIN_MODE=__ADMIN_MODE__;
+const MAX_MB=__MAX_MB__, MAX_FILES=__MAX_FILES__, ADMIN_MODE=__ADMIN_MODE__,
+      MAX_CONC=ADMIN_MODE?3:1;
+function extRejectMsg(allowed, cur){
+ var curTxt=cur?('.'+cur):'（没有扩展名）';
+ return '当前文件夹仅支持以下扩展名『'+allowed.join('/')+'』，你上传的文件扩展名为『'+curTxt+'』，不合法。\\n'
+  +'修改扩展名请勿直接将文件重命名修改，应该使用特定的工具进行修改文件格式。直接使用重命名修改扩展名是无效的。';
+}
+const UPLOAD_TOKEN='__UPLOAD_TOKEN__';
 const MAX_SIZE=MAX_MB*1024*1024;
 const BLOCKED=['exe','bat','cmd','com','scr','msi','apk','jar','vbs','ps1','sh','dll','so'];
 let queue=[],seq=0,running=0,canceled=false,started=false;
@@ -942,6 +2021,8 @@ function extOf(n){const i=n.lastIndexOf('.');return i<0?'':n.slice(i+1).toLowerC
 function stemOf(n){const i=n.lastIndexOf('.');return (i<0?n:n.slice(0,i)).trim().toLowerCase()}
 function totalBytes(){return queue.reduce((s,t)=>s+t.file.size,0)}
 function sentBytes(){return queue.reduce((s,t)=>s+(t.finished&&t.status!=='error'?t.file.size:(t.status==='uploading'?t.file.size*t.pct/100:0)),0)}
+function folderClosed(){var o=fself.options[fself.selectedIndex];if(!o)return false;var ts=parseInt(o.dataset.deadlineTs||'0',10);return o.dataset.closed==='1'||(ts>0&&Date.now()>ts)}
+function folderDeadlineText(){var o=fself.options[fself.selectedIndex];return o?(o.dataset.deadline||''):''}
 drop.onclick=()=>pick.click();
 pick.onchange=()=>{addFiles(pick.files);pick.value='';};
 // 移动端 accept 策略分两种环境(实测差异很大, 不能一刀切):
@@ -961,15 +2042,27 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
 // 若当月一个文件夹都没有(月初还没建任务), 自动退回"全部", 否则学生选不到文件夹、交不了作业。
 (function(){
  var fy=document.getElementById('fy'),fm=document.getElementById('fm'),
-     fs=document.getElementById('folder'),hint=document.getElementById('ymhint');
+     fs=document.getElementById('folder'),hint=document.getElementById('ymhint'),
+     dlhint=document.getElementById('dlhint');
  if(!fy||!fm||!fs)return;
  var src=Array.prototype.slice.call(fs.querySelectorAll('option[data-ym]'))
-   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||''}});
+   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dl:o.dataset.deadline||'',ts:o.dataset.deadlineTs||'',cl:o.dataset.closed||'',ext:o.dataset.ext||''}});
  if(!src.length){if(hint){hint.textContent='还没有任何文件夹，请联系老师新建';hint.classList.add('show')}return}
  var now=new Date(),
      curY=String(now.getFullYear()),
      curM=('0'+(now.getMonth()+1)).slice(-2),
      fellBack=false;
+ function isClosedOpt(o){
+  if(!o)return false;
+  var ts=parseInt(o.dataset.deadlineTs||'0',10);
+  return o.dataset.closed==='1'||(ts>0&&Date.now()>ts);
+ }
+ function syncDL(){
+  if(!dlhint)return;
+  var o=fs.options[fs.selectedIndex], d=o?(o.dataset.deadline||''):'', closed=isClosedOpt(o);
+  if(d){dlhint.textContent=(closed?'已截止 ':'截止 ')+d;dlhint.classList.toggle('closed',closed);dlhint.classList.add('show')}
+  else {dlhint.textContent='';dlhint.classList.remove('show');dlhint.classList.remove('closed')}
+ }
  function render(){
   var y=fy.value,m=fm.value,prev=fs.value;
   var list=src.filter(function(o){
@@ -983,9 +2076,14 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
   ph.value='';ph.disabled=true;ph.selected=true;ph.textContent='请选择文件夹';
   fs.appendChild(ph);
   list.forEach(function(o){
-   var e=document.createElement('option');e.value=o.v;e.textContent=o.t;fs.appendChild(e);
+   var e=document.createElement('option');e.value=o.v;e.textContent=o.t;
+   e.dataset.deadline=o.dl||'';e.dataset.deadlineTs=o.ts||'';
+   if(o.cl)e.dataset.closed='1';
+   if(o.ext)e.dataset.ext=o.ext;
+   fs.appendChild(e);
   });
   fs.value=list.some(function(o){return o.v===prev})?prev:'';
+  syncDL();
   if(hint){
    if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
    else if(fellBack){hint.textContent='当前年月暂无新建文件夹，已自动显示全部';hint.classList.add('show')}
@@ -997,17 +2095,29 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
  fm.value=curM;
  if(!render()){fellBack=true;fy.value='all';fm.value='all';render()}
  fy.onchange=fm.onchange=function(){fellBack=false;render()};
+ fs.addEventListener('change',syncDL);
 })();
 drop.ondragover=e=>{e.preventDefault();drop.classList.add('on')};
 drop.ondragleave=()=>drop.classList.remove('on');
 drop.ondrop=e=>{e.preventDefault();drop.classList.remove('on');addFiles(e.dataTransfer.files)};
 function addFiles(list){
+ if(folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
  if(started&&queue.some(t=>t.status==='pending'||t.status==='uploading')){
   msg.textContent='还有文件在上传中，请等待完成或取消后再添加';msg.className='msg err';return;}
+ if(MAX_FILES<=1){
+  // 同学端只允许 1 个文件: 再选新文件就替换掉列表里原来的那个
+  const _arr=Array.prototype.slice.call(list);
+  if(!_arr.length)return;
+  list=_arr.slice(0,1);
+  queue.length=0;
+ }
  let reject=0;
+ const _fo=fself.options[fself.selectedIndex];
+ const allowed=(_fo&&_fo.dataset.ext)?_fo.dataset.ext.split(',').map(x=>x.trim().toLowerCase()).filter(Boolean):[];
  for(const f of list){
   if(queue.length>=MAX_FILES){msg.textContent='一次最多提交 '+MAX_FILES+' 个文件';msg.className='msg err';break;}
   const e=extOf(f.name);
+  if(!ADMIN_MODE&&allowed.length&&!allowed.includes('.'+e)){var _em=extRejectMsg(allowed,e);queue.push(mk(f,'error',_em.split('\\n')[0]));alert(_em);reject++;continue;}
   if(!ADMIN_MODE&&BLOCKED.includes(e)){queue.push(mk(f,'error','不支持的文件类型：.'+e));reject++;continue;}
   if(!ADMIN_MODE&&f.size>MAX_SIZE){queue.push(mk(f,'error','单个文件超过 '+MAX_MB+'MB 限制'));reject++;continue;}
   if(queue.some(t=>t.status!=='error'&&stemOf(t.file.name)===stemOf(f.name))){
@@ -1111,7 +2221,7 @@ function precheckWho(){
   }), Promise.resolve(true));
  });
 }
-// 上传前查重: 该文件夹内是否已有「这个同学」的文件, 有就让用户选 替换/保留/取消
+// 上传前查重: 该文件夹内是否已有「这个同学」的文件, 有就让用户选 替换/取消上传
 function precheck(){
  const pend=queue.filter(t=>t.status==='pending');
  if(!pend.length)return Promise.resolve(true);
@@ -1119,16 +2229,18 @@ function precheck(){
   const fd=new FormData();
   fd.append('folder',uploadFolder);
   fd.append('name',t.file.name);
+  const who=t.who||getWho(); if(who)fd.append('chosen',who);
   return fetch('/upload/check',{method:'POST',body:fd})
    .then(r=>r.json()).catch(()=>({dup:false}));
  })).then(rs=>{
   const dups=pend.filter((t,i)=>rs[i]&&rs[i].dup);
   if(!dups.length)return true;
-  dupfolder.textContent=uploadFolder;
-  duplist.innerHTML=dups.map((t,i)=>{
-   const r=rs[pend.indexOf(t)];
-   const ex=(r.existing||[]).map(x=>'<small>已存在：'+esc(x)+'</small>').join('');
-   return '<div class=dupitem><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8Z"/><path d="M14 3.5V8h4.5"/></svg> '+esc(t.file.name)+'<br>'+ex+'</div>';
+  const first=dups[0], fr=rs[pend.indexOf(first)];
+  const oldName=(fr.existing&&fr.existing[0])||'原文件';
+  duptext.textContent='你已经在该文件夹上传了「'+oldName+'」，请问该新文件要如何处理？';
+  duplist.innerHTML=dups.slice(1).map(t=>{
+   const r=rs[pend.indexOf(t)], o=(r.existing&&r.existing[0])||'原文件';
+   return '<div class=dupitem>你已经在该文件夹上传了「'+esc(o)+'」，请问该新文件要如何处理？</div>';
   }).join('');
   dupmask.classList.add('on');
   return new Promise(res=>{
@@ -1151,6 +2263,15 @@ function askSmall(){
 }
 go.onclick=()=>{
  if(!fself.value){msg.textContent='请先选择要提交到的文件夹';msg.className='msg err';return;}
+ if(folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
+ if(!ADMIN_MODE){
+  const _fo=fself.options[fself.selectedIndex];
+  const allowed=(_fo&&_fo.dataset.ext)?_fo.dataset.ext.split(',').map(x=>x.trim().toLowerCase()).filter(Boolean):[];
+  if(allowed.length){
+   const bad=queue.filter(t=>{const e=extOf(t.file.name);return e&&!allowed.includes('.'+e)});
+   if(bad.length){var _bm=extRejectMsg(allowed,extOf(bad[0].file.name));msg.textContent=_bm.split('\\n')[0];msg.className='msg err';alert(_bm);return;}
+  }
+ }
  uploadFolder=fself.value;
  go.disabled=true;
  if(ADMIN_MODE){go.disabled=false;started=true;canceled=false;render();tick();return;}
@@ -1177,6 +2298,33 @@ function tick(){
  if(!busy){ finish(); }
  render();
 }
+function showDupRetry(t, oldName){
+ // 多个文件同时 409 时排队逐个询问: 只用一个弹窗, 每次只绑定当前这个文件,
+ // 处理完再弹下一个。原来直接赋值 onclick 会被后一个覆盖, 前面的文件永远无法替换/取消。
+ dupQ.push({t:t,old:oldName});
+ if(!dupBusy)nextDup();
+}
+function nextDup(){
+ if(!dupQ.length){dupBusy=false;return;}
+ var it=dupQ.shift(), tt=it.t;
+ dupBusy=true;
+ duptext.textContent='你已经在该文件夹上传了「'+(it.old||'原文件')+'」，请问该新文件要如何处理？';
+ duplist.innerHTML='';
+ dupmask.classList.add('on');
+ dupReplace.onclick=function(){
+  dupmask.classList.remove('on');
+  replaceSet.add(tt.id);
+  tt.finished=false;tt.status='pending';tt.pct=0;tt.msg='';
+  render();send(tt);
+  dupBusy=false;setTimeout(nextDup,0);
+ };
+ dupCancel.onclick=function(){
+  dupmask.classList.remove('on');
+  tt.finished=true;tt.status='canceled';tt.msg='已取消上传';
+  render();tick();
+  dupBusy=false;setTimeout(nextDup,0);
+ };
+}
 function send(t){
  // 关键: 重试/重发时必须复位 finished 与进度, 否则上一次失败留下的 finished=true
  // 会让这次请求的 onload 直接 return, 结果被丢弃, 界面永远停在"上传中/0%"
@@ -1185,6 +2333,7 @@ function send(t){
  const fd=new FormData();
  fd.append('file',t.file);
  fd.append('folder',uploadFolder);
+ if(ADMIN_MODE&&UPLOAD_TOKEN)fd.append('token',UPLOAD_TOKEN);
  if(replaceSet.has(t.id))fd.append('replace','1');
  // 已确认的身份: 文件名认不出人时, 服务端用它按模板命名
  const _who=t.who||getWho();
@@ -1210,7 +2359,25 @@ function send(t){
     t.status=(r.status==='skipped')?'skipped':'done';t.msg='';
    }catch(e){t.status='done';}
   }else if(xhr.status===413){t.status='error';t.msg='文件过大，服务器拒绝接收';}
-  else if(xhr.status===400){t.status='error';t.msg='服务器拒绝该文件（如文件夹不存在）';}
+  else if(xhr.status===400||xhr.status===403){
+   t.status='error';
+   let _full='';
+   try{const _j=JSON.parse(xhr.responseText||'{}');_full=(_j&&_j.message)||''}catch(e){}
+   if(!_full){
+    _full=(xhr.responseText||'').replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim()
+     .replace(/^\\s*(40[03]|403)\\s*(Bad Request|Forbidden)?\\s*/i,'');
+   }
+   t.msg=_full?(_full.split('\\n')[0]||'').slice(0,140):'服务器拒绝该文件';
+   if(/文件内容与扩展名不符|文件格式不符合|真实文件格式|截止|不合法/.test(_full))alert(_full);
+  }
+  else if(xhr.status===409){
+   t.status='error';t.msg='检测到重复提交';
+   var _dr={};try{_dr=JSON.parse(xhr.responseText||'{}')}catch(e){}
+   showDupRetry(t,(_dr.existing&&_dr.existing[0])||'原文件');
+   render();
+   tick();   // 必须继续派发: 否则并发多个 409 后 pending 文件会永久停在"等待中"
+   return;
+  }
   else{t.status='error';t.msg='服务器错误 ('+xhr.status+')';}
   render();tick();};
  xhr.onerror=xhr.onabort=()=>{ if(t.finished)return; clearInterval(wd);t.finished=true; running--;
@@ -1392,26 +2559,90 @@ render();
  updateBadge();
  if(!getCur())setTimeout(open,320);
 })();
+(function(){
+ var b=document.getElementById('clsbtn'),m=document.getElementById('clsmask'),x=document.getElementById('clsclose');
+ if(!b||!m)return;
+ function open(){m.classList.add('show')}
+ function close(){m.classList.remove('show')}
+ b.onclick=open;
+ if(x)x.onclick=close;
+ m.addEventListener('click',function(e){if(e.target===m)close()});
+ document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'&&m.classList.contains('show'))close();
+ });
+})();
 </script></body></html>""")
 
 def load_beian() -> str:
-    """页脚备案信息: 读 DATA_DIR 下的 .icp / .police 两个文本文件(可只写其中一个)。
-    文件不存在就返回空串(页脚不渲染)。拿到备案号后只需写文件, 不用改代码、不用重新部署。"""
+    """页脚备案与举报渠道: 读 DATA_DIR 下的 .icp / .police / .contact 三个文本文件。
+    每个编号都带官方查询链接(工信部 beian.miit.gov.cn / 公安部 beian.mps.gov.cn),
+    缺失的文件自动跳过。拿到编号后只需写文件, 不用改代码、不用重新部署。
+    .police 留空时页脚只显示 ICP; 写入后自动与 ICP 并列同行, 无需调整布局。"""
     def rd(name):
         try:
             with open(os.path.join(DATA_DIR, name), encoding="utf-8") as f:
                 return f.read().strip()
         except OSError:
             return ""
-    icp, police = rd(".icp"), rd(".police")
-    parts = []
+    icp, police, contact = rd(".icp"), rd(".police"), rd(".contact")
+    if not (icp or police or contact):
+        return ""
+    marks = []
     if icp:
-        parts.append('<a href="https://beian.miit.gov.cn/" target="_blank" '
+        marks.append('<a href="https://beian.miit.gov.cn/" target="_blank" '
                      'rel="noopener noreferrer">%s</a>' % html.escape(icp))
     if police:
-        parts.append('<a href="https://beian.gov.cn/" target="_blank" '
-                     'rel="noopener noreferrer">%s</a>' % html.escape(police))
-    return ('<div class=beian>' + ' · '.join(parts) + '</div>') if parts else ""
+        code = re.sub(r"\D", "", police)          # 查询参数只取数字
+        href = ("https://beian.mps.gov.cn/#/query/webSearch?code=" + code
+                if code else "https://beian.mps.gov.cn/")
+        marks.append('<span class=beianpol><img class=beianico src="/beian-icon.png" '
+                     'alt="">%s</span>'
+                     % ('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
+                        % (html.escape(href), html.escape(police))))
+    rows = []
+    if marks:
+        rows.append('<div class=sfrow>' + '<span class=beiansep>·</span>'.join(marks) + '</div>')
+    if contact:
+        rows.append('<div class=sfrow>违法与不良信息举报邮箱：'
+                    '<a href="mailto:%s">%s</a></div>'
+                    % (html.escape(contact), html.escape(contact)))
+    return '<div class=sitefoot>' + ''.join(rows) + '</div>'
+
+def _site_logo(name):
+    """站点标识文件: 放在 data/ 下, 换图只需替换文件, 不用改代码、不用重启。
+    文件不存在返回 404(前端 alt 兜底), 不报错。"""
+    p = os.path.join(DATA_DIR, name)
+    if not os.path.isfile(p):
+        abort(404)
+    return send_file(p, mimetype="image/png", max_age=86400)
+
+
+@app.get("/logo.png")
+def site_logo():
+    """简版(校徽+校名), 窄屏使用"""
+    return _site_logo("logo.png")
+
+
+@app.get("/logo-full.png")
+def site_logo_full():
+    """完整版(含校训), 宽屏使用"""
+    return _site_logo("logo-full.png")
+
+
+@app.get("/beian-icon.png")
+def site_beian_icon():
+    """公安联网备案图标(官方 36x40): 放在 data/beian-icon.png"""
+    return _site_logo("beian-icon.png")
+
+
+@app.get("/pattern.svg")
+def site_pattern():
+    """背景纹路(线稿): 放在 data/pattern.svg, 换图只替换文件"""
+    p = os.path.join(DATA_DIR, "pattern.svg")
+    if not os.path.isfile(p):
+        abort(404)
+    return send_file(p, mimetype="image/svg+xml", max_age=86400)
+
 
 def index_html(embed: bool = False) -> str:
     # 不再提供"未分类(根目录)"选项: 必须选择文件夹才能提交;
@@ -1419,15 +2650,32 @@ def index_html(embed: bool = False) -> str:
     folders = list_folders()
     yms = {d: folder_ym(d) for d in folders}
     opts = '<option value="" selected disabled>请选择文件夹</option>'
+    _exts = load_folder_exts()
     for d in folders:
-        opts += (f'<option value="{html.escape(d)}" data-ym="{yms[d]}">'
-                 f'{html.escape(d)}</option>')
+        md = deadline_md(d)
+        ts = deadline_ts(d)
+        closed = folder_closed(d)
+        ex = ",".join(_exts.get(d, []))
+        suffix = f" · 截止{md}" if md else ""
+        attrs = (f' data-deadline="{html.escape(md)}"' if md else "")
+        if ts:
+            attrs += f' data-deadline-ts="{ts}"'
+        if closed:
+            attrs += ' data-closed="1"'
+        if ex:
+            attrs += f' data-ext="{html.escape(ex)}"'
+        opts += (f'<option value="{html.escape(d)}" data-ym="{yms[d]}"{attrs}>'
+                 f'{html.escape(d + suffix)}</option>')
     # 年/月 筛选: 年 = 实际出现过的年份; 月 = 01..12
     years = sorted({ym[:4] for ym in yms.values() if ym}, reverse=True)
+    _now = time.localtime()
+    _cy, _cm = str(_now.tm_year), f"{_now.tm_mon:02d}"
     year_opts = '<option value="all">全部</option>' + "".join(
-        f'<option value="{y}">{y}</option>' for y in years)
+        f'<option value="{y}"{" selected" if y == _cy else ""}>{y}</option>'
+        for y in years)
     month_opts = '<option value="all">全部</option>' + "".join(
-        f'<option value="{m:02d}">{m}</option>' for m in range(1, 13))
+        f'<option value="{m:02d}"{" selected" if f"{m:02d}" == _cm else ""}>{m}</option>'
+        for m in range(1, 13))
     ann = load_announcement()
     if ann:
         announce = ('<div class="glass announce">'
@@ -1442,14 +2690,17 @@ def index_html(embed: bool = False) -> str:
         # 管理端内嵌: 背景透明融入管理页, 隐藏页标题/上限提示, 且不做任何客户端限制
         limit_hint = ""
         max_mb_v, max_files_v, admin_mode = "Infinity", "Infinity", "true"
+        pick_title, multiple_attr = "点击选择文件（可多选）", " multiple"
         embed_css = ("html,body{background:transparent!important}.orb{display:none!important}"
-                     ".admbtn,.admmask,.whoami,.namemask{display:none!important}"
+                     ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts,.clsmask{display:none!important}"
                      "body{padding:0!important}h1,.sub{display:none!important}"
-                     ".wrap{max-width:100%!important}.drop small:empty{display:none}")
+                     ".wrap{max-width:100%!important;padding:0!important;margin:0!important}"
+                     ".drop small:empty{display:none}")
     else:
-        limit_hint = (f"或拖拽文件到此处 · 单个 ≤ {cfg['max_mb']}MB · "
-                      f"单次最多 {cfg['max_files']} 个")
-        max_mb_v, max_files_v, admin_mode = str(cfg["max_mb"]), str(cfg["max_files"]), "false"
+        # 同学端: 一次只能上传 1 个文件(不再提供数量设置)
+        limit_hint = f"或拖拽文件到此处 · 单个 ≤ {cfg['max_mb']}MB · 一次 1 个"
+        max_mb_v, max_files_v, admin_mode = str(cfg["max_mb"]), "1", "false"
+        pick_title, multiple_attr = "点击选择文件（一次只能选 1 个）", ""
         embed_css = ""
     return (INDEX_TPL.replace("__FOLDERS__", opts)
             .replace("__YEARS__", year_opts)
@@ -1457,12 +2708,15 @@ def index_html(embed: bool = False) -> str:
             .replace("__NAMES_JSON__",
                      json.dumps([] if embed else load_roster(),
                                 ensure_ascii=False).replace("</", "<\\/"))
-            .replace("__BEIAN__", load_beian())
+            .replace("__BEIAN__", "" if embed else load_beian())
             .replace("__ANNOUNCE__", announce)
             .replace("__LIMIT_HINT__", limit_hint)
+            .replace("__PICK_TITLE__", pick_title)
+            .replace("__MULTIPLE__", multiple_attr)
             .replace("__MAX_MB__", max_mb_v)
             .replace("__MAX_FILES__", max_files_v)
             .replace("__ADMIN_MODE__", admin_mode)
+            .replace("__UPLOAD_TOKEN__", ADMIN_TOKEN if embed else "")
             .replace("__EMBED_CSS__", embed_css))
 
 def upload_pane_parts():
@@ -1477,16 +2731,24 @@ def upload_pane_parts():
                 r"\.sub\{[^}]*\}"):
         css = re.sub(pat, "", css, count=1)
     css = re.sub(r"body\{[^}]*\}\s*\.wrap\{[^}]*\}\s*h1\{[^}]*\}", "", css)
-    for pat in (r"html,body\{background:transparent!important\}",
-                r"\.orb\{display:none!important\}",
-                r"body\{padding:0!important\}",
-                r"h1,\.sub\{display:none!important\}",
-                r"\.wrap\{max-width:100%!important\}",
-                r"\.drop small:empty\{display:none\}"):
-        css = re.sub(pat, "", css)
+    # 逐条精确移除嵌入样式; 这些规则带 !important, 若残留会污染管理页(例如
+    # .wrap{max-width:100%!important} 会把管理页的 780px 限宽顶掉变成通栏)。
+    for rule in ("html,body{background:transparent!important}",
+                 ".orb{display:none!important}",
+                 ".admbtn,.admmask,.whoami,.namemask,.sitehead,.siterule,.siteacts,.clsmask{display:none!important}",
+                 "body{padding:0!important}",
+                 "h1,.sub{display:none!important}",
+                 ".wrap{max-width:100%!important;padding:0!important;margin:0!important}",
+                 ".drop small:empty{display:none}"):
+        css = css.replace(rule, "")
     pre = page.split("<script>", 1)[0]
     body = pre.split("</style>", 1)[1]
     body = re.sub(r'<div class="orb [abc]"></div>', "", body)
+    body = re.sub(r"<header class=sitehead>.*?</header>\s*", "", body, count=1, flags=re.S)
+    body = re.sub(r"<div class=siterule></div>\s*", "", body, count=1)
+    body = re.sub(r"<div class=paper></div>\s*", "", body, count=1)
+    body = re.sub(r"<!--CLS_START-->.*?<!--CLS_END-->\s*", "", body, count=1, flags=re.S)
+    body = re.sub(r"<div class=siteacts>.*?</div>\s*", "", body, count=1, flags=re.S)
     body = re.sub(r"<h1>作业提交</h1>\s*<p class=sub>[^<]*</p>", "", body, count=1)
     body = body.replace("<div class=wrap>", '<div id="upPane">', 1)
     js = page.split("<script>", 1)[1].split("</script>", 1)[0]
@@ -1511,12 +2773,27 @@ def upload():
     folder = safe_name(folder)
     if folder not in list_folders():
         abort(400, "文件夹不存在")
+    if not is_admin() and folder_closed(folder):
+        abort(403, f"该文件夹已于 {deadline_md(folder)} 截止，不能再上传")
     target = os.path.join(UPLOAD_DIR, folder) if folder else UPLOAD_DIR
     f.seek(0)
     name = safe_name(f.filename)
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    if not is_admin():
+        _exts = load_folder_exts().get(folder, [])
+        if _exts and ext not in [x.lstrip(".") for x in _exts]:
+            abort(400, ext_reject_msg(_exts, ext))
+    if ext in BLOCKED_EXT:
+        abort(400, "不支持的文件类型：." + ext)
+    _ok, _real = validate_content(f, ext)
+    if not _ok:
+        abort(400, content_reject_msg(_real, ext))
+    _stem, _ = os.path.splitext(name)
+    if ext:
+        name = _stem + "." + ext
     path = os.path.join(target, name)
-    # replace=1: 上传前弹窗确认过「替换原文件」——删掉该文件夹内属于同一同学的
-    # 所有文件(识别优先, 认不出按精确同名), 让新文件顶替, 不再走 (n) 改名
+    # replace=1: 上传前弹窗确认过「替换」——删掉该文件夹内属于同一上传人的
+    # 所有文件(只按身份, 不看文件名/扩展名), 让新文件顶替, 不再走 (n) 改名
     replace_mode = (request.form.get("replace") or "") == "1"
     # 同学在「你是谁？」里确认的身份: 文件名认不出人时用它兜底命名
     chosen = (request.form.get("chosen") or "").strip()[:32]
@@ -1524,8 +2801,18 @@ def upload():
     # 说明是传输中途断了(网络/休眠/隧道), 而不是服务端处理卡住
     print(f"[upload] 开始 {name} · {request.content_length or '?'} 字节 · "
           f"来自 {request.remote_addr} · replace={int(replace_mode)}", flush=True)
+    pairs = load_roster_pairs()
+    dups = student_files_in(target, name, pairs, chosen)
+    if dups and not replace_mode:
+        first = os.path.basename(dups[0])
+        return Response(json.dumps({
+            "status": "duplicate",
+            "new": name,
+            "existing": [os.path.basename(x) for x in dups],
+            "message": f"你已经在该文件夹上传了「{first}」，请问该新文件要如何处理？"
+        }, ensure_ascii=False), status=409, mimetype="application/json")
     if replace_mode:
-        for pf in student_files_in(target, name, load_roster_pairs()):
+        for pf in dups:
             try:
                 os.remove(pf)
             except OSError:
@@ -1550,8 +2837,7 @@ def upload():
 @app.post("/upload/check")
 def upload_check():
     """上传前查重(同学端调用, 无需令牌)。
-    命中任一即弹窗: ①去掉后缀后的文件名相同(不区分大小写, 后缀可不同);
-    ②识别出是同一个同学(文件名不同也算)。"""
+    优先按上传人身份; 服务端没有身份时按「格式化后的文件名」比较。"""
     folder = (request.form.get("folder") or "").strip()[:32]
     if folder:
         folder = safe_name(folder)
@@ -1564,26 +2850,13 @@ def upload_check():
         return Response(json.dumps({"dup": False}),
                         mimetype="application/json")
     pairs = load_roster_pairs()
-    who = None
-    if load_config().get("recognize"):
-        who, _ = recognize_student(name, pairs)
-    stem = os.path.splitext(name)[0].strip().lower()
-    existing = []
-    if os.path.isdir(target):
-        for fn in os.listdir(target):
-            fp = os.path.join(target, fn)
-            if not os.path.isfile(fp):
-                continue
-            same_stem = os.path.splitext(fn)[0].strip().lower() == stem
-            same_person = False
-            if who:
-                w2, _ = recognize_student(fn, pairs)
-                same_person = (w2 == who)
-            if same_stem or same_person:
-                existing.append(fn)
+    chosen = (request.form.get("chosen") or "").strip()[:32]
+    who = identity_of(name, pairs, chosen)
+    existing = [os.path.basename(p) for p in student_files_in(target, name, pairs, chosen)]
     return Response(json.dumps({"dup": bool(existing),
                                 "student": who[0] if who else "",
-                                "existing": existing}),
+                                "existing": existing,
+                                "new": name}),
                     mimetype="application/json")
 
 # ---------- 管理页 ----------
@@ -1604,6 +2877,14 @@ h1{font-size:30px;font-weight:800;margin-bottom:18px;
  border-radius:14px;color:#5a6a81;background:rgba(255,255,255,.4);border:1px solid rgba(255,255,255,.7);
  transition:.2s;box-shadow:0 3px 10px rgba(31,45,80,.08)}
 .tab:hover{background:rgba(255,255,255,.75)}
+.subtabs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding:2px 0 10px;margin-bottom:2px}
+.subtabs::-webkit-scrollbar{display:none}
+.subtab{font:inherit;font-size:12.5px;font-weight:600;white-space:nowrap;cursor:pointer;
+ padding:7px 13px;border-radius:99px;border:1px solid rgba(120,140,170,.3);
+ background:rgba(255,255,255,.5);color:#6a7890;transition:.16s}
+.subtab:hover{color:#3d5580;border-color:rgba(79,124,255,.45)}
+.subtab.on{color:#fff;background:linear-gradient(135deg,#4f7cff,#7a5cff);border-color:transparent;
+ box-shadow:0 4px 12px rgba(79,124,255,.25)}
 .tab.on{color:#fff;background:linear-gradient(135deg,#4f7cff,#7a5cff);border-color:transparent;
  box-shadow:0 8px 22px rgba(79,104,255,.35), inset 0 1px 0 rgba(255,255,255,.4)}
 .upframe{width:100%;height:calc(100vh - 215px);min-height:620px;border:none;background:transparent;display:block}
@@ -1662,6 +2943,10 @@ h3 .svgico{width:19px;height:19px;vertical-align:-.2em;color:#4f6cff;margin-righ
 .fmgr>.lbl{display:block;margin-bottom:10px}
 .fmgr-btns{display:flex;gap:10px;flex-wrap:wrap}
 .fmgr-btns .btn{flex:1;min-width:92px;justify-content:center;text-align:center;padding:12px 10px}
+/* 窄屏: 新建/重命名 各占一半, 删除独占一行(破坏性操作不挤在小按钮里) */
+@media(max-width:560px){.fmgr-btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+ .fmgr-btns .btn{min-width:0;width:100%;white-space:nowrap;padding:11px 4px;font-size:13px}
+ .fmgr-btns .btn.danger{grid-column:1/-1}}
 .fmgr-btns .btn.armed{background:rgba(255,120,100,.22);color:#c0392b;
  border-color:rgba(255,120,100,.5);animation:pulse 1s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.75}}
@@ -1711,6 +2996,37 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 .ftag{display:inline-block;font-size:11.5px;font-weight:600;color:#1f6f8b;
  padding:2px 9px;border-radius:99px;margin-left:8px;vertical-align:1px;
  background:rgba(127,227,255,.18);border:1px solid rgba(127,227,255,.45)}
+.ftplrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:26px}
+.ftplrow .ftag{margin-left:0}
+.ftpltpl{font-size:12.5px;color:#5a6a81}
+.ftplxform{margin-left:auto;display:inline-flex}
+.ftplx{font:inherit;font-size:11.5px;line-height:1.6;padding:2px 10px;border-radius:99px;
+ color:#7b8798;background:rgba(255,255,255,.5);border:1px solid rgba(120,140,170,.28);
+ cursor:pointer;transition:.16s}
+.ftplx:hover{color:#c0392b;border-color:rgba(192,57,43,.35);background:rgba(255,240,240,.8)}
+.ftplx:active{transform:translateY(1px)}
+.ftplnone{font-size:12.5px;color:#8a97ab;padding:2px 2px 12px}
+.fdelform{display:inline-flex;margin:0}
+.fdelform button{font:inherit}
+.goform{display:inline-flex;margin:0}
+.dlbar{display:flex;flex-direction:column;align-items:stretch;gap:10px;margin:2px 0 12px}
+.dlbar .tsel{width:100%;flex:1 1 auto}
+.dlbar .tsel select{flex:1 1 auto;min-width:0}
+.dlbar .tsel-ym{width:auto;flex:0 0 auto}
+.dlbar .tsel-ym select{flex:0 0 auto;width:auto;min-width:86px}
+.dlpickrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dlpickrow select,.dlpickrow input[type=date],.dlpickrow input[type=time]{font:inherit;font-size:13px;padding:6px 9px;border-radius:10px;
+ border:1.5px solid rgba(120,140,180,.45);background:rgba(255,255,255,.9);
+ color:#243049;outline:none;min-width:68px}
+.dlpickrow select:focus,.dlpickrow input[type=date]:focus,.dlpickrow input[type=time]:focus{border-color:#4f7cff;box-shadow:0 0 0 3px rgba(79,124,255,.14)}
+.dlcur{font-size:12.5px;color:#8a97ab;margin-left:4px;white-space:nowrap}
+.dlcur.set{color:#1f6f8b;font-weight:600}
+.dlacts{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.dlacts .cta{flex:1;min-width:180px;justify-content:center;text-align:center}
+.dlacts .btn{justify-content:center}
+.ymhint{display:none;font-size:12.5px;color:#8a97ab;margin:-6px 2px 12px}
+.ymhint.show{display:block}
+@media(max-width:600px){.ftplxform{margin-left:0}}
 .fsub{color:#71809b;font-size:12.5px;margin-top:4px}
 .facts{display:flex;gap:8px;flex-shrink:0}
 .empty{text-align:center;color:#8a97ab;font-size:14px;padding:34px 0}
@@ -1718,7 +3034,10 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 @media(max-width:600px){
  body{padding:16px 12px 40px}
  h1{font-size:25px}
- .row{flex-direction:column;align-items:stretch}
+ .row{flex-direction:column;align-items:stretch;gap:8px}
+ /* 文件名最多两行, 超出省略: 避免把 .docx 拆成两行 */
+ .fname{font-size:14px;word-break:normal;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
  .facts{justify-content:flex-end}
  .facts .btn{flex:1;justify-content:center;padding:12px 0}
  .panel{padding:14px}
@@ -1753,6 +3072,7 @@ __UP_CSS__
 __CHECK_ICON__
   <button type=button class=ticbtn id=btnAnn title="公告栏"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v4a1 1 0 0 0 1 1h2l5.5 4V5L7 9H5a1 1 0 0 0-1 1Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a9 9 0 0 1 0 12"/></svg></button>
   <button type=button class=ticbtn id=btnCfg title="设置"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>
+  <a class=ticbtn href=/admin/logout title="退出登录" style="text-decoration:none"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4.5h3.5a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H15"/><path d="m10 8-4 4 4 4"/><path d="M6 12h9"/></svg></a>
  </div>
 </div>
 <div class=tabs>
@@ -1844,7 +3164,15 @@ __UP_JS__
 </div>
 
 <div id=tabCfg style="display:none">
- <section class="glass panel">
+<div class=subtabs id=subTabs>
+ <button type=button class="subtab on" data-sub=basic>基本设置</button>
+ <button type=button class="subtab" data-sub=tpl>文件名规则</button>
+ <button type=button class="subtab" data-sub=deadline>截止时间</button>
+ <button type=button class="subtab" data-sub=ext>格式限制</button>
+ <button type=button class="subtab" data-sub=roster>名单与规范</button>
+</div>
+
+ <div class=subpage data-sub=basic style="display:block"><section class="glass panel">
   <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>上传设置</h3>
   <p class=sub2>名单识别用于作业核对与重复提交提示；自动规范化用于上传后按模板改名。关掉开关，管理页对应功能入口随之隐藏。</p>
   <form method=post action=/admin/settings id=cfgform>
@@ -1874,26 +3202,19 @@ __UP_JS__
     </div>
    </div>
    <div class=fld>
-    <span class=cap>单个最大传输文件</span>
+    <span class=cap>上传单个文件大小上限</span>
     <div class=numrow>
      <input type=number name=max_mb min=10 max=5000 value="__MAX_MB_CFG__">
      <span class=unit>MB</span><span class=rng>（10–5000）</span>
     </div>
    </div>
-   <div class=fld>
-    <span class=cap>单次最多传输文件数量</span>
-    <div class=numrow>
-     <input type=number name=max_files min=1 max=999 value="__MAX_FILES_CFG__">
-     <span class=unit>个</span><span class=rng>（1–999）</span>
-    </div>
-   </div>
    <button type=submit class=cta style="width:100%;margin-top:6px;text-align:center;justify-content:center">保存设置</button>
-   <p class=note id=cfgNote style="display:none">模板里写 <b>班级 / 姓名 / 学号 / 文件名称 / 日期</b> 五个关键字（可增删、自由排序），中间加任意连接符号；<b>日期为当天</b>（年.月.日）；<b>班级</b>取名单里的班级，名单没写就用上面的默认班级。<br><b>实时预览：</b><span id=tplPrev></span><br>关闭开关后：上传保持原名（同名仍自动加 (1) 防覆盖），对应功能入口从管理页隐藏；「作业核对」只受名单识别开关影响。<br>「单个大小 / 单次数量」只限制<b>同学端</b>（服务端不限制）；<b>管理端上传不受任何限制</b>。</p>
+   <p class=note id=cfgNote style="display:none">模板里写 <b>班级 / 姓名 / 学号 / 文件名称 / 日期</b> 五个关键字（可增删、自由排序），中间加任意连接符号；<b>日期为当天</b>（年.月.日）；<b>班级</b>取名单里的班级，名单没写就用上面的默认班级。<br><b>实时预览：</b><span id=tplPrev></span><br>关闭开关后：上传保持原名（同名仍自动加 (1) 防覆盖），对应功能入口从管理页隐藏；「作业核对」只受名单识别开关影响。<br>「单个大小」只限制<b>同学端</b>（服务端不限制）；<b>管理端上传不受任何限制</b>。同学端<b>一次只能上传 1 个文件</b>，管理端可多选。</p>
    <button type=button class="btn mini" id=noteBtn onclick="toggleNote()">展开说明 ▾</button>
   </form>
- </section>
+ </section></div>
 
-<section class="glass panel">
+<div class=subpage data-sub=tpl style="display:none"><section class="glass panel">
  <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.8A2.8 2.8 0 0 1 6.8 4h3.9l9.3 9.3-6.7 6.7L4 10.7Z"/><circle cx="8.6" cy="8.2" r="1.2"/></svg>文件名规则（按文件夹单独设置）</h3>
  <p class=sub2>默认用上面的全局模板。某个文件夹有特殊要求时在这里单独指定，例如马原作业要「班级 姓名 学号」；该文件夹的上传改名、批量规范、核对识别都会按它走。<b>模板留空保存 = 清除该文件夹的规则</b>，回到全局模板。</p>
  <div class=ftpllist style="display:flex;flex-direction:column;gap:6px;margin:2px 0 16px">__FTPL_ROWS__</div>
@@ -1919,16 +3240,182 @@ __UP_JS__
   <button type=submit class=cta style="width:100%;margin-top:6px;text-align:center;justify-content:center">保存该文件夹的规则</button>
   <p class=note style="display:block">优先级：<b>文件夹专属模板 &gt; 全局模板</b>。已存在的文件不会自动改名，需要点管理页的「规范文件名」批量处理。</p>
  </form>
-</section>
- <section class="glass panel">
+</section></div>
+<div class=subpage data-sub=deadline style="display:none"><section class="glass panel">
+ <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>提交截止时间（按文件夹设置）</h3>
+ <p class=sub2>和上传页一样选文件夹、按年月筛选；选中后直接设置该文件夹的截止日期和时间（精确到分钟）。超过截止时间后禁止同学上传（管理员不受限）。</p>
+ __DEADLINE_ERR__
+ <div class=ftpllist id=dlrows>__DEADLINE_ROWS__<div class=ftplnone id=dlrowsEmpty style="display:none">当前年月还没有设置截止时间的文件夹</div></div>
+ <form method=post action=/admin/folder_deadline id=dlform>
+  <input type=hidden name=token value="__TOKEN__">
+  <input type=hidden name=folder value="__CURFOLDER__">
+  <div class=dlbar>
+   <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=dlfolder name=dl_folder>__DEADLINE_FOLDER_OPTS__</select></span>
+   <span class="tsel tsel-ym"><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>年月</label><select id=dlyf>__DEADLINE_YEARS__</select><select id=dlym>__DEADLINE_MONTHS__</select></span>
+  </div>
+  <p class=ymhint id=dlymhint></p>
+  <div class="fld dlpick">
+   <span class=cap>截止时间</span>
+   <div class=dlpickrow>
+    <input type=date id=dldate name=dl_date>
+    <input type=time id=dltime name=dl_time step=60>
+    <span class=dlcur id=dlcur>当前：未设置</span>
+   </div>
+  </div>
+  <div class=dlacts>
+   <button type=submit class=cta>保存这个文件夹的截止时间</button>
+   <button type=submit name=action value=clear class="btn danger" onclick="return confirm('清除这个文件夹的截止时间？')">删除截止</button>
+  </div>
+  <p class=note style="display:block">保存/删除都只影响当前选中的这个文件夹；时间按服务器本地时区（CST）。</p>
+ </form>
+<script>
+(function(){
+ var f=document.getElementById('dlfolder'), yf=document.getElementById('dlyf'), ym=document.getElementById('dlym'),
+     dateEl=document.getElementById('dldate'), timeEl=document.getElementById('dltime'),
+     hint=document.getElementById('dlymhint'), cur=document.getElementById('dlcur');
+ if(!f||!yf||!ym||!dateEl||!timeEl)return;
+ var src=Array.prototype.slice.call(f.querySelectorAll('option[data-ym]'))
+  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dt:o.dataset.dt||''}});
+ var now=new Date(), curY=String(now.getFullYear()), curM=('0'+(now.getMonth()+1)).slice(-2), fellBack=false;
+ function filterRows(){
+  var box=document.getElementById('dlrows'), emp=document.getElementById('dlrowsEmpty');
+  if(!box)return;
+  var y=yf.value, mm=ym.value, n=0;
+  Array.prototype.forEach.call(box.querySelectorAll('.ftplrow'), function(r){
+   var q=r.getAttribute('data-ym')||'';
+   var ok=(y==='all'||q.slice(0,4)===y)&&(mm==='all'||q.slice(5,7)===mm);
+   r.style.display=ok?'':'none';
+   if(ok)n++;
+  });
+  if(emp)emp.style.display=n?'none':'';
+ }
+ function syncEditor(){
+  filterRows();
+  var o=f.options[f.selectedIndex], dt=o?(o.dataset.dt||''):'', dpart='', tpart='';
+  if(dt){var p=dt.split(' ');dpart=p[0]||'';tpart=p[1]||'23:59'}
+  dateEl.value=dpart;
+  timeEl.value=tpart||'';
+  if(cur){cur.textContent=dt?'当前：截止'+dt:'当前：未设置';cur.classList.toggle('set',!!dt)}
+ }
+ function render(){
+  var y=yf.value,mm=ym.value,prev=f.value;
+  var list=src.filter(function(o){
+   if(!o.ym)return y==='all'&&mm==='all';
+   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
+   if(mm!=='all'&&o.ym.slice(5,7)!==mm)return false;
+   return true;
+  });
+  while(f.firstChild)f.removeChild(f.firstChild);
+  var ph=document.createElement('option');ph.value='';ph.disabled=true;ph.selected=true;ph.textContent='请选择文件夹';f.appendChild(ph);
+  list.forEach(function(o){var e=document.createElement('option');e.value=o.v;e.textContent=o.t;e.dataset.ym=o.ym;e.dataset.dt=o.dt;f.appendChild(e)});
+  f.value=list.some(function(o){return o.v===prev})?prev:'';
+  if(hint){
+   if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
+   else if(fellBack){hint.textContent='当前年月暂无文件夹，已自动显示全部';hint.classList.add('show')}
+   else {hint.textContent='';hint.classList.remove('show')}
+  }
+  syncEditor();
+  return list.length;
+ }
+ yf.value=[].some.call(yf.options,function(o){return o.value===curY})?curY:'all';
+ ym.value=curM;
+ if(!render()){fellBack=true;yf.value='all';ym.value='all';render()}
+ yf.onchange=ym.onchange=function(){fellBack=false;render()};
+ f.onchange=syncEditor;
+ syncEditor();
+})();
+</script>
+</section></div>
+<div class=subpage data-sub=ext style="display:none"><section class="glass panel">
+ <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h3.2l2 2h6.8A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-12A2.5 2.5 0 0 1 4 16.5Z"/><path d="m9 14 2 2 4-4"/></svg>文件格式限制（按文件夹设置）</h3>
+ <p class=sub2>不填 = 不限制。管理员手动输入，每个格式必须带点，多个用逗号分隔，例如 <b>.iso,.png,.pdf,.zip,.mp4</b>。</p>
+ __EXT_ERR__
+ __EXT_MSG__
+ __EXT_WARN__
+ <div class=ftpllist id=extrows>__EXT_ROWS__<div class=ftplnone id=extrowsEmpty style="display:none">当前年月还没有设置格式限制的文件夹</div></div>
+ <form method=post action=/admin/folder_ext id=extform>
+  <input type=hidden name=token value="__TOKEN__">
+  <input type=hidden name=folder value="__CURFOLDER__">
+  <div class=dlbar>
+   <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=extfolder name=ext_folder>__EXT_FOLDER_OPTS__</select></span>
+   <span class="tsel tsel-ym"><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>年月</label><select id=extyf>__EXT_YEARS__</select><select id=extym>__EXT_MONTHS__</select></span>
+  </div>
+  <p class=ymhint id=extymhint></p>
+  <div class=fld>
+   <span class=cap>允许的扩展名</span>
+   <input type=text id=extvalue name=ext_value maxlength=500 placeholder=".png,.jpg,.pdf（留空保存 = 不限制）">
+   <span class=dlcur id=extcur>当前：不限制</span>
+  </div>
+  <div class=dlacts>
+   <button type=submit class=cta>保存这个文件夹的格式限制</button>
+   <button type=submit name=action value=clear class="btn danger" onclick="return confirm('清除该文件夹的格式限制？')">删除限制</button>
+  </div>
+  <p class=note style="display:block">保存/删除只影响当前选中的文件夹；未设置时默认不限制。危险的可执行扩展名不允许放行。</p>
+ </form>
+<script>
+(function(){
+ var f=document.getElementById('extfolder'), yf=document.getElementById('extyf'), ym=document.getElementById('extym'),
+     val=document.getElementById('extvalue'), hint=document.getElementById('extymhint'), cur=document.getElementById('extcur');
+ if(!f||!yf||!ym||!val)return;
+ var src=Array.prototype.slice.call(f.querySelectorAll('option[data-ym]'))
+  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',ext:o.dataset.ext||''}});
+ var now=new Date(), curY=String(now.getFullYear()), curM=('0'+(now.getMonth()+1)).slice(-2), fellBack=false;
+ function filterRows(){
+  var box=document.getElementById('extrows'), emp=document.getElementById('extrowsEmpty');
+  if(!box)return;
+  var y=yf.value, mm=ym.value, n=0;
+  Array.prototype.forEach.call(box.querySelectorAll('.ftplrow'), function(r){
+   var q=r.getAttribute('data-ym')||'';
+   var ok=(y==='all'||q.slice(0,4)===y)&&(mm==='all'||q.slice(5,7)===mm);
+   r.style.display=ok?'':'none';
+   if(ok)n++;
+  });
+  if(emp)emp.style.display=n?'none':'';
+ }
+ function syncEditor(){
+  filterRows();
+  var o=f.options[f.selectedIndex], ex=o?(o.dataset.ext||''):'';
+  val.value=ex;
+  if(cur){cur.textContent=ex?'当前：'+ex:'当前：不限制';cur.classList.toggle('set',!!ex)}
+ }
+ function render(){
+  var y=yf.value,mm=ym.value,prev=f.value;
+  var list=src.filter(function(o){
+   if(!o.ym)return y==='all'&&mm==='all';
+   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
+   if(mm!=='all'&&o.ym.slice(5,7)!==mm)return false;
+   return true;
+  });
+  while(f.firstChild)f.removeChild(f.firstChild);
+  var ph=document.createElement('option');ph.value='';ph.disabled=true;ph.selected=true;ph.textContent='请选择文件夹';f.appendChild(ph);
+  list.forEach(function(o){var e=document.createElement('option');e.value=o.v;e.textContent=o.t;e.dataset.ym=o.ym;e.dataset.ext=o.ext;f.appendChild(e)});
+  f.value=list.some(function(o){return o.v===prev})?prev:'';
+  if(hint){
+   if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
+   else if(fellBack){hint.textContent='当前年月暂无文件夹，已自动显示全部';hint.classList.add('show')}
+   else {hint.textContent='';hint.classList.remove('show')}
+  }
+  syncEditor();
+  return list.length;
+ }
+ yf.value=[].some.call(yf.options,function(o){return o.value===curY})?curY:'all';
+ ym.value=curM;
+ if(!render()){fellBack=true;yf.value='all';ym.value='all';render()}
+ yf.onchange=ym.onchange=function(){fellBack=false;render()};
+ f.onchange=syncEditor;
+ syncEditor();
+})();
+</script>
+</section></div>
+ <div class=subpage data-sub=roster style="display:none"><section class="glass panel">
   <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4.5" width="12" height="16" rx="2.2"/><path d="M9.5 3.2h5a1.2 1.2 0 0 1 1.2 1.2V6H8.3V4.4a1.2 1.2 0 0 1 1.2-1.2Z"/><path d="M9 10h6"/><path d="M9 13.5h6"/><path d="M9 17h4"/></svg>名单与规范设置</h3>
   <p class=sub2>应交名单：__ROSTER_STATUS__</p>
   <div class=stackbtn>
-   <a class="btn" href="/admin/roster?token=__TOKEN__&folder=__CURFOLDER__"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z"/></svg>编辑名单</a>
+   <a class="btn" href="/admin/roster?folder=__CURFOLDER__"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z"/></svg>编辑名单</a>
 __NORM_BTN__
   </div>
   <p class=hintbox-text style="margin-top:14px">名单用于核对谁交了、识别重复提交；「规范文件名」按上面的命名模板批量改名历史文件，识别不出身份的文件不会动。</p>
- </section>
+ </section></div>
 </div>
 
 </div>
@@ -2035,6 +3522,21 @@ rform.onsubmit=e=>{
  }).catch(()=>{rbtn.disabled=false;
   alert('网络异常，无法确认文件数量，请重试');});
 };
+// 设置页二级 TAB
+const subTabs=document.getElementById('subTabs');
+let lastSub='basic';
+function showSub(n){
+ lastSub=n;
+ if(subTabs)Array.prototype.forEach.call(subTabs.querySelectorAll('.subtab'),function(b){
+  b.classList.toggle('on',b.getAttribute('data-sub')===n);
+ });
+ Array.prototype.forEach.call(document.querySelectorAll('.subpage'),function(p){
+  p.style.display=(p.getAttribute('data-sub')===n)?'block':'none';
+ });
+}
+if(subTabs)Array.prototype.forEach.call(subTabs.querySelectorAll('.subtab'),function(b){
+ b.onclick=function(){showSub(b.getAttribute('data-sub'))};
+});
 // 页面切换: TAB(文件管理/上传文件) + 标题右侧小按钮(公告栏/设置), 全部切页
 const tabManage=document.getElementById('tabManage'),tabUpload=document.getElementById('tabUpload'),
  tabAnn=document.getElementById('tabAnn'),tabCfg=document.getElementById('tabCfg'),
@@ -2043,6 +3545,7 @@ const tabManage=document.getElementById('tabManage'),tabUpload=document.getEleme
 function showTab(w){
  const pages={manage:tabManage,upload:tabUpload,ann:tabAnn,cfg:tabCfg};
  for(const k in pages){pages[k].style.display=(k===w)?'block':'none';}
+ if(w==='cfg')showSub(lastSub);
  bM.classList.toggle('on',w==='manage');
  bU.classList.toggle('on',w==='upload');
  btnAnn.classList.toggle('on',w==='ann');
@@ -2160,7 +3663,7 @@ textarea:focus{border-color:rgba(90,124,255,.8);box-shadow:0 0 0 3px rgba(90,124
  <div class="glass panel"><textarea name=names placeholder="每行一个同学，例如：&#10;张三 20260000000001&#10;20260000000002 李四">__NAMES__</textarea></div>
  <div class=acts>
   <button type=submit class=cta>💾 保存名单</button>
-  <a class=btn href="/admin?token=__TOKEN__&__BACK__">← 返回管理页</a>
+  <a class=btn href="/admin?__BACK__">← 返回管理页</a>
  </div>
  <p class=hint><b>为什么需要学号：</b>上传的文件会被自动识别是谁交的（按姓名匹配），然后重命名为「学号 姓名」的标准格式——学号从这份名单里取，所以同学文件名里学号写错都能自动纠正。<b>只有姓名没有学号时，自动重命名不启用</b>（核对功能不受影响）。<br><b>核对规则：</b>点「开始核对」后，系统按当前筛选的文件夹把每个文件名与名单比对。同学们的命名是「学号 + 姓名」，分隔符不限（连写、空格、+、_ 都认）。系统先精确比对姓名部分，比对不上的再用「姓名是否出现在文件名里」兜底；两种都没匹配上的文件会列入「无法识别」，由你人工确认。</p>
 </form>
@@ -2241,12 +3744,12 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 </style>
 <div class="orb a"></div><div class="orb b"></div><div class="orb c"></div>
 <div class=wrap>
-<a class="btn backtop" href="/admin?token=__TOKEN__&__BACK__">← 返回管理页</a>
+<a class="btn backtop" href="/admin?__BACK__">← 返回管理页</a>
 <h1>作业核对报告</h1>
 <p class=sub>核对范围：__SCOPE____NOTE__</p>
 <div class=cfilter>
  <span class=lbl>文件夹</span>
- <select id=cfolder onchange="location='/admin/check?token=__TOKEN__&amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select>
+ <select id=cfolder onchange="location='/admin/check?amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select>
  <select id=cyf title="按年份筛选文件夹">__MYEARS__</select>
  <select id=cym title="按月份筛选文件夹">__MMONTHS__</select>
 </div>
@@ -2258,7 +3761,7 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
  var src=Array.prototype.slice.call(sel.querySelectorAll('option[data-ym]'))
   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||''}});
  if(!src.length)return;
- function go(v){location='/admin/check?token=__TOKEN__&folder='+encodeURIComponent(v)}
+ function go(v){location='/admin/check?folder='+encodeURIComponent(v)}
  function render(){
   var y=fy.value,m=fm.value,keep=sel.value;
   var list=src.filter(function(o){
@@ -2278,6 +3781,16 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
   if(!stillOk)go(sel.value);
  }
  fy.onchange=fm.onchange=render;
+ // 默认: 有具体文件夹就对齐它所在年月, 否则当前年月; 该年月没有文件夹则退回全部
+ var now=new Date(),curY=String(now.getFullYear()),curM=('0'+(now.getMonth()+1)).slice(-2);
+ var curOpt=sel.options[sel.selectedIndex],curYm=curOpt?(curOpt.dataset.ym||''):'';
+ if(curYm){fy.value=curYm.slice(0,4);fm.value=curYm.slice(5,7)}
+ else{fy.value=[].some.call(fy.options,function(o){return o.value===curY})?curY:'all';fm.value=curM}
+ var hasCur=src.some(function(o){
+  return (fy.value==='all'||o.ym.slice(0,4)===fy.value)&&
+         (fm.value==='all'||o.ym.slice(5,7)===fm.value);
+ });
+ if(!hasCur){fy.value='all';fm.value='all'}
  render();
 })();
 </script>
@@ -2342,8 +3855,8 @@ h1{font-size:30px;font-weight:800;margin-bottom:6px;
 .tsel{display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0}
 .tsel label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 .tsel select{min-width:0}
-.tsel-ym{flex:0 1 220px}
-.tsel-ym select{flex:1 1 0;min-width:66px}
+.tsel-ym{flex:0 0 auto}
+.tsel-ym select{flex:0 0 auto;min-width:86px;width:auto}
 .ymhint{display:none;font-size:12.5px;color:#8a97ab;margin:-6px 2px 12px}
 .ymhint.show{display:block}
 h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
@@ -2376,7 +3889,7 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 <h1>规范文件名</h1>
 <p class=sub>__SCOPE____NOTE__</p>
 <div class="glass tool">
- <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=nfolder onchange="location='/admin/normalize?token=__TOKEN__&amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select></span>
+ <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=nfolder onchange="location='/admin/normalize?amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select></span>
  <span class="tsel tsel-ym"><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>年月</label><select id=nyf title="按年份筛选文件夹">__MYEARS__</select><select id=nym title="按月份筛选文件夹">__MMONTHS__</select></span>
 </div>
 <p class=ymhint id=ymhint></p>
@@ -2395,7 +3908,7 @@ __WARNBOX__
 __SKIPSEC__
 <div class=acts>
  __GOBTN__
- <a class=btn href="/admin?token=__TOKEN__&__BACK__">← 返回管理页</a>
+ <a class=btn href="/admin?__BACK__">← 返回管理页</a>
 </div>
 </div>
 <script>
@@ -2446,7 +3959,7 @@ __SKIPSEC__
  fy.onchange=fm.onchange=function(){
   var keep=sel.value;render();
   if(keep&&keep!=='all'&&keep!=='__root__'&&sel.value!==keep){
-   location='/admin/normalize?token=__TOKEN__&folder='+encodeURIComponent(sel.value);
+   location='/admin/normalize?folder='+encodeURIComponent(sel.value);
   }
  };
 })();
@@ -2462,13 +3975,17 @@ def folder_options(cur: str) -> str:
     return rows.rstrip("\n")
 
 def ym_options():
-    """(年份下拉, 月份下拉) 的 option 串, 供管理端/核对页按年月筛选文件夹"""
+    """(年份下拉, 月份下拉) 的 option 串, 默认选中当前年月"""
     yms = {d: folder_ym(d) for d in list_folders()}
     years = sorted({v[:4] for v in yms.values() if v}, reverse=True)
+    _now = time.localtime()
+    cur_y, cur_m = str(_now.tm_year), f"{_now.tm_mon:02d}"
     years_html = '<option value="all">全部</option>' + "".join(
-        f'<option value="{y}">{y}</option>' for y in years)
+        f'<option value="{y}"{" selected" if y == cur_y else ""}>{y}</option>'
+        for y in years)
     months_html = '<option value="all">全部</option>' + "".join(
-        f'<option value="{m:02d}">{m}</option>' for m in range(1, 13))
+        f'<option value="{m:02d}"{" selected" if f"{m:02d}" == cur_m else ""}>{m}</option>'
+        for m in range(1, 13))
     return years_html, months_html
 
 LOGIN_FAIL_FILE = os.path.join(DATA_DIR, ".login_fail.json")
@@ -2499,6 +4016,51 @@ def client_ip() -> str:
         ip = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
     return ip or (request.remote_addr or "-")
 
+LOGIN_TPL = """<!doctype html><html lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>管理员登录</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;
+justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+background:linear-gradient(135deg,#eaf1ff,#f6ecff 55%,#e9f9ff)}
+.box{width:min(92vw,380px);padding:30px 26px;border-radius:22px;
+background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.9);
+box-shadow:0 18px 60px rgba(60,90,160,.16);backdrop-filter:blur(18px)}
+h1{font-size:21px;margin:0 0 6px;color:#243049} p{font-size:13px;color:#71809b;margin:0 0 20px}
+input{width:100%;padding:11px 13px;border-radius:12px;border:1.5px solid rgba(120,140,180,.4);
+font-size:15px;outline:none;background:rgba(255,255,255,.9)}
+input:focus{border-color:#4f7cff;box-shadow:0 0 0 3px rgba(79,124,255,.14)}
+button{margin-top:14px;width:100%;padding:12px;border:none;border-radius:12px;cursor:pointer;
+font-weight:700;font-size:15px;color:#fff;background:linear-gradient(120deg,#4f7cff,#7d5cff)}
+.msg{color:#c0392b;font-size:13px;min-height:18px;margin-top:8px}
+</style><body><div class=box><h1>管理员登录</h1><p>输入管理密码后即可进入后台，30 天内免重复登录。</p>
+<form method=post action=/admin/login>
+<input type=hidden name=next value="__NEXT__">
+<input type=password name=password placeholder="管理密码" autofocus required>
+<button type=submit>登录</button></form><div class=msg id=msg></div></div>
+<script>
+var p=new URLSearchParams(location.search);
+if(p.get('err'))document.getElementById('msg').textContent='密码错误或尝试次数过多';
+</script></body></html>"""
+
+def _safe_next(raw: str) -> str:
+    v = (raw or "").strip()
+    # 只允许站内路径, 防止开放重定向
+    return v if v.startswith("/") and not v.startswith("//") else "/admin"
+
+@app.get("/admin/login")
+def admin_login_page():
+    if is_admin():
+        return redirect("/admin")
+    return Response(LOGIN_TPL.replace("__NEXT__", html.escape(_safe_next(request.args.get("next")), quote=True)),
+                    mimetype="text/html")
+
+@app.get("/admin/logout")
+def admin_logout():
+    resp = redirect("/admin/login")
+    resp.delete_cookie("hw_admin")
+    return resp
+
 @app.post("/admin/login")
 def admin_login():
     """同学端「管理员」按钮的登录入口: 账号固定 admin, 只校验密码(=管理令牌)。
@@ -2517,12 +4079,21 @@ def admin_login():
     if pwd and pwd == ADMIN_TOKEN:
         fails.pop(ip, None)
         _fail_save(fails)
-        return Response(json.dumps({"ok": True, "url": "/admin?token=" + ADMIN_TOKEN}),
-                        mimetype="application/json")
+        nxt = _safe_next(request.form.get("next"))
+        if request.form.get("next"):
+            resp = redirect(nxt)
+        else:
+            resp = Response(json.dumps({"ok": True, "url": "/admin"}),
+                            mimetype="application/json")
+        resp.set_cookie("hw_admin", _admin_session(), max_age=30 * 86400,
+                        httponly=True, samesite="Lax", secure=request.is_secure)
+        return resp
     hist.append(now)
     fails[ip] = hist
     _fail_save(fails)
     time.sleep(0.5)          # 轻微延迟, 抬高暴力尝试成本
+    if request.form.get("next"):
+        return redirect("/admin/login?err=1")
     return Response(json.dumps({"ok": False, "msg": "密码错误"}, ensure_ascii=False),
                     mimetype="application/json")
 
@@ -2543,15 +4114,18 @@ def admin():
     for rel, fn, p, mt, sz in files:
         rel_path = (rel + "/" + fn) if rel else fn
         href_dl = "/admin/download/" + quote(rel_path)
-        href_del = "/admin/delete/" + quote(rel_path)
         tag = (f'<span class=ftag>{html.escape(rel)}</span>' if rel
                else '<span class=ftag>未分类</span>')
         rows += (f"<div class=row data-fn=\"{html.escape(fn.lower())}\">"
                  f"<div class=fmeta><div class=fname>{html.escape(fn)}{tag}</div>"
                  f"<div class=fsub>{fmt_sz(sz)} · 上传于 {time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}</div></div>"
                  f"<div class=facts>"
-                 f"<a class=btn href='{href_dl}?token={ADMIN_TOKEN}'><svg class='svgico' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4.5v11'/><path d='m7.5 10.5 4.5 4.5 4.5-4.5'/><path d='M4.5 16v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3'/></svg>下载</a>"
-                 f"<a class=\"btn danger\" href='{href_del}?token={ADMIN_TOKEN}&folder={quote(folder)}' onclick=\"return confirm('确定删除该文件?')\">删除</a>"
+                 f"<a class=btn href='{href_dl}'><svg class='svgico' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4.5v11'/><path d='m7.5 10.5 4.5 4.5 4.5-4.5'/><path d='M4.5 16v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3'/></svg>下载</a>"
+                 f"<form method=post action=/admin/delete class=fdelform onsubmit=\"return confirm('确定删除该文件?')\">"
+                 f"<input type=hidden name=token value=\"{ADMIN_TOKEN}\">"
+                 f"<input type=hidden name=rel value=\"{html.escape(rel_path)}\">"
+                 f"<input type=hidden name=folder value=\"{html.escape(folder)}\">"
+                 f"<button type=submit class=\"btn danger\">删除</button></form>"
                  f"</div></div>")
     if not files:
         if folder != "all":
@@ -2583,7 +4157,7 @@ def admin():
     _cfg = load_config()
     _rec = _cfg.get("recognize", True)
     _norm = _cfg.get("normalize", True) and _rec
-    norm_btn = (f'   <a class="btn" href="/admin/normalize?token={ADMIN_TOKEN}'
+    norm_btn = (f'   <a class="btn" href="/admin/normalize'
                 f'&folder={quote(folder)}"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a9 9 0 0 1 1.8 4.7A9 9 0 0 1 18.5 10a9 9 0 0 1-4.7 1.8A9 9 0 0 1 12 16.5a9 9 0 0 1-1.8-4.7A9 9 0 0 1 5.5 10a9 9 0 0 1 4.7-1.8A9 9 0 0 1 12 3.5Z"/><path d="M18.5 16.5c.3.9.9 1.5 1.8 1.8-.9.3-1.5.9-1.8 1.8-.3-.9-.9-1.5-1.8-1.8.9-.3 1.5-.9 1.8-1.8Z"/></svg>规范文件名</a>' if _norm else '')
     _chk_svg = ('<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
@@ -2591,7 +4165,7 @@ def admin():
                 '<path d="M9.5 3.2h5a1.2 1.2 0 0 1 1.2 1.2V6H8.3V4.4a1.2 1.2 0 0 1 1.2-1.2Z"/>'
                 '<path d="m9 13 2 2 4-4.5"/></svg>')
     check_icon = (f'<button type=button class=ticbtn id=btnCheck title="作业核对" '
-                  f'onclick="location=\'/admin/check?token={ADMIN_TOKEN}'
+                  f'onclick="location=\'/admin/check'
                   f'&folder={quote(folder)}\'">{_chk_svg}</button>'
                   if _rec else '')
     if not _rec:
@@ -2609,11 +4183,100 @@ def admin():
     _rows = ""
     for _f in list_folders():
         if _f in _ftpls:
-            _rows += (f'<div><span class=ftag>{html.escape(_f)}</span>'
-                      f'<span style="font-size:12.5px;color:#5a6a81;margin-left:8px">'
-                      f'{html.escape(_ftpls[_f])}</span></div>')
+            _rows += (f'<div class=ftplrow>'
+                      f'<span class=ftag>{html.escape(_f)}</span>'
+                      f'<span class=ftpltpl>{html.escape(_ftpls[_f])}</span>'
+                      f'<form method=post action=/admin/folder_tpl class=ftplxform '
+                      f'onsubmit="return confirm(\'取消该文件夹的单独命名规则，恢复全局模板？\')">'
+                      f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                      f'<input type=hidden name=folder value="{html.escape(folder)}">'
+                      f'<input type=hidden name=tpl_folder value="{html.escape(_f)}">'
+                      f'<input type=hidden name=tpl_value value="">'
+                      f'<button type=submit class=ftplx title="取消该文件夹的单独规则，恢复全局模板">取消</button>'
+                      f'</form></div>')
     ftpl_rows = _rows or ('<div style="font-size:13px;color:#8a97ab">'
                           '暂无单独设置的文件夹，全部使用全局模板</div>')
+    # 文件夹提交截止时间: 选中文件夹后直接编辑
+    _dls = load_folder_deadlines()
+    _dlfopts = ""
+    for _f in list_folders():
+        _dt = _dls.get(_f, "")
+        _dlfopts += (f'<option value="{html.escape(_f)}" data-ym="{folder_ym(_f)}" '
+                     f'data-dt="{html.escape(_dt)}">{html.escape(_f)}</option>')
+    # 已设置的截止时间列表: 只列还没到期的; 已过期 = 失效, 不再展示(上传也已被拦)
+    _dlrows = ""
+    for _f in list_folders():
+        _dt = _dls.get(_f, "")
+        if not _dt or folder_closed(_f):
+            continue
+        _dlrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
+                    f'<span class=ftag>{html.escape(_f)}</span>'
+                    f'<span class=ftpltpl>截止 {html.escape(deadline_text(_dt))}</span>'
+                    f'<form method=post action=/admin/folder_deadline class=ftplxform '
+                    f'onsubmit="return confirm(\'取消该文件夹的截止时间？\')">'
+                    f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                    f'<input type=hidden name=folder value="{html.escape(folder)}">'
+                    f'<input type=hidden name=dl_folder value="{html.escape(_f)}">'
+                    f'<input type=hidden name=action value=clear>'
+                    f'<button type=submit class=ftplx title="取消该文件夹的截止时间">取消</button>'
+                    f'</form></div>')
+    _dly, _dlm = ym_options()
+    deadline_err = ('<p class=note style="display:block;color:#c0392b">'
+                    '日期或时间无效：请选择有效的日期和时间。</p>'
+                    if request.args.get("dlerr") == "1" else "")
+    # 文件格式限制
+    _exts = load_folder_exts()
+    _extfopts = ""
+    for _f in list_folders():
+        _ex = ",".join(_exts.get(_f, []))
+        _extfopts += (f'<option value="{html.escape(_f)}" data-ym="{folder_ym(_f)}" '
+                      f'data-ext="{html.escape(_ex)}">{html.escape(_f)}</option>')
+    # 已设置的格式限制列表(按年月过滤, 由前端 JS 控制显示)
+    _extrows = ""
+    for _f in list_folders():
+        _ex = _exts.get(_f, [])
+        if not _ex:
+            continue
+        _extrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
+                     f'<span class=ftag>{html.escape(_f)}</span>'
+                     f'<span class=ftpltpl>允许 {html.escape(", ".join(_ex))}</span>'
+                     f'<form method=post action=/admin/folder_ext class=ftplxform '
+                     f'onsubmit="return confirm(\'清除该文件夹的格式限制（恢复为不限制）？\')">'
+                     f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                     f'<input type=hidden name=folder value="{html.escape(folder)}">'
+                     f'<input type=hidden name=ext_folder value="{html.escape(_f)}">'
+                     f'<input type=hidden name=action value=clear>'
+                     f'<button type=submit class=ftplx title="清除该文件夹的格式限制">取消</button>'
+                     f'</form></div>')
+    _ey, _em = ym_options()
+    ext_err = ('<p class=note style="display:block;color:#c0392b">'
+               '格式不合法：每个格式都必须以 . 开头，多个用逗号分隔，且不能包含危险扩展名。</p>'
+               if request.args.get("exterr") == "1" else "")
+    ext_msg = ""
+    if request.args.get("extok") == "1":
+        ext_msg = ('<p class=note style="display:block;color:#2e7d5b">'
+                   '格式限制已保存；没有发现不符合格式的旧文件。</p>')
+    elif request.args.get("extclear") == "1":
+        ext_msg = ('<p class=note style="display:block;color:#2e7d5b">'
+                   '已取消该文件夹的格式限制。</p>')
+    elif request.args.get("extkeep") == "1":
+        ext_msg = ('<p class=note style="display:block;color:#8a5a00">'
+                   '已保留不符合格式的旧文件；以后新上传按新格式限制。</p>')
+    elif request.args.get("extdel") is not None:
+        try:
+            _del_n = int(request.args.get("extdel") or "0")
+        except ValueError:
+            _del_n = 0
+        ext_msg = (f'<p class=note style="display:block;color:#2e7d5b">'
+                   f'已删除 {_del_n} 个不符合格式的旧文件。</p>')
+    ext_warn = ""
+    if folder not in ("", "all", "__root__"):
+        _bad = illegal_files(folder) if _exts.get(folder) else []
+        if _bad:
+            ext_warn = (f'<p class=note style="display:block;color:#8a5a00">'
+                        f'当前文件夹有 <b>{len(_bad)}</b> 个旧文件不符合格式，'
+                        f'<a href="/admin/folder_ext/review'
+                        f'&folder={quote(folder)}">点此处理</a>。</p>')
     _my, _mm = ym_options()
     up_css, up_body, up_js = upload_pane_parts()
     page = (ADMIN_TPL
@@ -2622,6 +4285,18 @@ def admin():
             .replace("__MMONTHS__", _mm)
             .replace("__CLS__", html.escape(load_default_class()))
             .replace("__FTPL_ROWS__", ftpl_rows)
+            .replace("__DEADLINE_FOLDER_OPTS__", _dlfopts)
+            .replace("__DEADLINE_YEARS__", _dly)
+            .replace("__DEADLINE_MONTHS__", _dlm)
+            .replace("__DEADLINE_ROWS__", _dlrows)
+            .replace("__EXT_ROWS__", _extrows)
+            .replace("__DEADLINE_ERR__", deadline_err)
+            .replace("__EXT_FOLDER_OPTS__", _extfopts)
+            .replace("__EXT_YEARS__", _ey)
+            .replace("__EXT_MONTHS__", _em)
+            .replace("__EXT_ERR__", ext_err)
+            .replace("__EXT_MSG__", ext_msg)
+            .replace("__EXT_WARN__", ext_warn)
             .replace("__FTPL_OPTS__", folder_options(""))
             .replace("__ROSTER_STATUS__", roster_status)
             .replace("__RECON__", " checked" if _cfg.get("recognize") else "")
@@ -2634,7 +4309,6 @@ def admin():
             .replace("__UP_JS__", up_js)
             .replace("__TPL__", html.escape(load_config()["template"]))
             .replace("__MAX_MB_CFG__", str(load_config()["max_mb"]))
-            .replace("__MAX_FILES_CFG__", str(load_config()["max_files"]))
             .replace("__ANNOUNCE_TEXT__", html.escape(ann_text))
             .replace("__ANNOUNCE_STATUS__", ann_status)
             .replace("__WARN__", warn_js)
@@ -2665,7 +4339,7 @@ def admin_announcement():
     else:
         save_announcement(request.form.get("text") or "")
     folder = norm_folder(request.form.get("folder"))
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    return redirect(f"/admin?folder={quote(folder)}")
 
 @app.post("/admin/settings")
 def admin_settings():
@@ -2679,11 +4353,10 @@ def admin_settings():
     if template_valid(tpl):
         cfg["template"] = tpl
     cfg["max_mb"] = _clamp(request.form.get("max_mb"), 10, 5000, cfg["max_mb"])
-    cfg["max_files"] = _clamp(request.form.get("max_files"), 1, 999, cfg["max_files"])
     save_config(cfg)
     save_default_class(request.form.get("class_name") or "")
     folder = norm_folder(request.form.get("folder"))
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    return redirect(f"/admin?folder={quote(folder)}")
 
 @app.post("/admin/folder_tpl")
 def admin_folder_tpl():
@@ -2700,7 +4373,142 @@ def admin_folder_tpl():
             d.pop(target, None)
     save_folder_tpls(d)
     folder = norm_folder(request.form.get("folder"))
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    return redirect(f"/admin?folder={quote(folder)}")
+
+@app.post("/admin/folder_deadline")
+def admin_folder_deadline():
+    """保存/删除单个文件夹的提交截止时间"""
+    if not is_admin():
+        abort(401)
+    target = safe_name((request.form.get("dl_folder") or "").strip()[:64])
+    action = (request.form.get("action") or "save").strip()
+    d = load_folder_deadlines()
+    err = False
+    if target in list_folders():
+        if action == "clear":
+            d.pop(target, None)
+        else:
+            ddate = (request.form.get("dl_date") or "").strip()
+            dtime = (request.form.get("dl_time") or "").strip() or "23:59"
+            dt = resolve_deadline(target, f"{ddate} {dtime}") if ddate else None
+            if dt:
+                d[target] = dt.strftime("%Y-%m-%d %H:%M")
+            else:
+                err = True
+    else:
+        err = True
+    save_folder_deadlines(d)
+    folder = norm_folder(request.form.get("folder"))
+    q = f"/admin?folder={quote(folder)}"
+    if err:
+        q += "&dlerr=1"
+    return redirect(q)
+
+@app.post("/admin/folder_ext")
+def admin_folder_ext():
+    """保存/删除单个文件夹的允许扩展名"""
+    if not is_admin():
+        abort(401)
+    target = safe_name((request.form.get("ext_folder") or "").strip()[:64])
+    action = (request.form.get("action") or "save").strip()
+    d = load_folder_exts()
+    err = False
+    if target in list_folders():
+        if action == "clear":
+            d.pop(target, None)
+        else:
+            exts, msg = normalize_exts(request.form.get("ext_value") or "")
+            if msg:
+                err = True
+            elif exts:
+                d[target] = exts
+            else:
+                d.pop(target, None)
+    else:
+        err = True
+    save_folder_exts(d)
+    folder = norm_folder(request.form.get("folder"))
+    q = f"/admin?folder={quote(folder)}"
+    if err:
+        q += "&exterr=1"
+        return redirect(q)
+    if target in list_folders() and action == "save" and illegal_files(target):
+        return redirect(f"/admin/folder_ext/review?folder={quote(target)}")
+    if target in list_folders() and d.get(target):
+        q += "&extok=1"
+    else:
+        q += "&extclear=1"
+    return redirect(q)
+
+@app.get("/admin/folder_ext/review")
+def admin_folder_ext_review():
+    """管理员设置格式限制后, 提示文件夹内已有的不合法扩展名文件"""
+    if not is_admin():
+        abort(401)
+    folder = safe_name((request.args.get("folder") or "").strip()[:64])
+    if folder not in list_folders():
+        abort(404)
+    exts = load_folder_exts().get(folder, [])
+    bad = illegal_files(folder)
+    if not exts or not bad:
+        return redirect(f"/admin?folder={quote(folder)}&extkeep=1")
+    rows = "".join(
+        f'<div class=ilrow><span class=ilname>{html.escape(fn)}</span>'
+        f'<span class=ilsz>{fmt_sz(sz)}</span></div>' for fn, sz in bad)
+    page = f"""<!doctype html><html lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>格式限制确认</title><style>{GLASS_CSS}
+body{{padding:26px 18px}}
+.wrap{{max-width:760px;margin:0 auto}}
+h1{{font-size:26px;margin-bottom:10px}}
+.sub{{color:#5a6a81;line-height:1.8;margin-bottom:16px}}
+.panel{{padding:18px 20px}}
+.illist{{border:1px solid rgba(120,140,180,.22);border-radius:12px;max-height:340px;overflow:auto;margin:10px 0 14px}}
+.ilrow{{display:flex;justify-content:space-between;gap:12px;padding:9px 12px;
+ border-bottom:1px solid rgba(120,140,180,.14);font-size:13px;color:#31405e}}
+.ilrow:last-child{{border-bottom:0}}
+.ilname{{word-break:break-all}}
+.ilsz{{color:#8a97ab;white-space:nowrap}}
+.warn{{font-size:13px;color:#8a5a00;background:rgba(255,193,79,.14);
+ border:1px solid rgba(224,150,40,.28);border-radius:10px;padding:10px 12px;line-height:1.8}}
+.acts{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center}}
+.acts .cta,.acts .btn{{justify-content:center;text-align:center}}
+</style>
+<div class=wrap>
+<h1>格式限制已保存</h1>
+<p class=sub>文件夹「<b>{html.escape(folder)}</b>」现在只允许 <b>{html.escape(','.join(exts))}</b>，但里面还有 <b>{len(bad)}</b> 个扩展名不符合的旧文件。</p>
+<div class="glass panel">
+ <div class=illist>{rows}</div>
+ <p class=warn>请选择处理方式：<b>删除</b>会立即删除下列文件，不可恢复；<b>保留</b>则旧文件继续存在，但以后新上传只能使用允许的格式。</p>
+ <div class=acts>
+  <form method=post action=/admin/folder_ext/delete_illegal
+        onsubmit="return confirm('确定删除这 {len(bad)} 个文件？不可恢复')">
+   <input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">
+   <input type=hidden name=folder value="{html.escape(folder)}">
+   <button type=submit class="btn danger">删除这些文件</button>
+  </form>
+  <a class=cta href="/admin?token={html.escape(ADMIN_TOKEN)}&folder={quote(folder)}&extkeep=1">保留这些文件</a>
+ </div>
+</div>
+</div></html>"""
+    return no_store(Response(page, mimetype="text/html"))
+
+@app.post("/admin/folder_ext/delete_illegal")
+def admin_folder_ext_delete_illegal():
+    """删除当前文件夹内扩展名不符合限制的旧文件"""
+    if not is_admin():
+        abort(401)
+    folder = safe_name((request.form.get("folder") or "").strip()[:64])
+    if folder not in list_folders():
+        abort(404)
+    n = 0
+    for fn, _sz in illegal_files(folder):
+        try:
+            os.remove(os.path.join(UPLOAD_DIR, folder, fn))
+            n += 1
+        except OSError:
+            pass
+    return redirect(f"/admin?folder={quote(folder)}&extdel={n}")
 
 @app.get("/admin/folder/add")
 def folder_add():
@@ -2710,18 +4518,20 @@ def folder_add():
     if name and name not in list_folders():
         os.makedirs(os.path.join(UPLOAD_DIR, name), exist_ok=True)
         set_folder_meta(name)          # 记录创建年月, 之后按它归入年/月筛选
-    return redirect(f"/admin?token={ADMIN_TOKEN}&{_back_query()}")
+    return redirect(f"/admin?{_back_query()}")
 
-@app.get("/admin/folder/delete")
+@app.post("/admin/folder/delete")
 def folder_delete():
+    """删整个文件夹(连同里面的文件)。只接受 POST, 防 GET 预取误删。"""
     if not is_admin():
         abort(401)
-    name = safe_name((request.args.get("name") or "").strip())[:32]
+    name = safe_name((request.form.get("name") or "").strip())[:32]
     if name and name in list_folders():
         # 删除文件夹时, 其中所有文件一并删除
         shutil.rmtree(os.path.join(UPLOAD_DIR, name), ignore_errors=True)
         drop_folder_meta(name)
-    return redirect(f"/admin?token={ADMIN_TOKEN}&{_back_query()}")
+        drop_folder_rules(name)
+    return redirect(f"/admin?{_back_query()}")
 
 @app.get("/admin/folder/rename")
 def folder_rename():
@@ -2734,10 +4544,11 @@ def folder_rename():
        and new not in list_folders():
         os.rename(os.path.join(UPLOAD_DIR, old), os.path.join(UPLOAD_DIR, new))
         rename_folder_meta(old, new)   # 创建年月记录跟着走
+        move_folder_rules(old, new)
         # 重命名成功后, 筛选自动切到新名字
-        return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(new)}")
+        return redirect(f"/admin?folder={quote(new)}")
     msg = "重命名失败：新名称不合法或已存在同名文件夹"
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(old)}"
+    return redirect(f"/admin?folder={quote(old)}"
                     f"&warn={quote(msg)}")
 
 @app.get("/admin/roster")
@@ -2772,7 +4583,7 @@ def admin_roster_save():
         f.write("\n".join((f"{n}\t{s}\t{c}" if c else (f"{n}\t{s}" if s else n))
                           for n, s, c in triples))
     folder = norm_folder(request.form.get("folder"))
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    return redirect(f"/admin?folder={quote(folder)}")
 
 @app.get("/admin/check")
 def admin_check():
@@ -2915,7 +4726,7 @@ def admin_exempt():
     else:
         data.pop(folder, None)      # 全不勾 = 清空该文件夹的免交设置
     save_exempt(data)
-    return redirect(f"/admin/check?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    return redirect(f"/admin/check?folder={quote(folder)}")
 
 def folder_files(folder: str):
     """收集某文件夹(或全部)下的所有文件 [(rel, fn, path)]; all 时含各子目录"""
@@ -2945,7 +4756,7 @@ def admin_range():
     if not fs:
         # 兜底: 正常流程前端已用 zipcheck 就地弹窗, 不会走到这里
         msg = f"文件夹「{fdesc}」下没有任何文件，未执行下载。"
-        return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}"
+        return redirect(f"/admin?folder={quote(folder)}"
                         f"&warn={quote(msg)}")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -3017,9 +4828,11 @@ def admin_normalize():
                    '请核对上面的清单——文件名按该文件夹的命名规则生成'
                    '（「设置」里的文件夹专属模板优先，没有则用全局模板）；'
                    '认不出是谁的、命中多个姓名的（如小组作业）会保持原样，列在下方「保持不变」里。</div>')
-        gobtn = (f'<a class=cta href="/admin/normalize/run?token={ADMIN_TOKEN}'
-                 f'&folder={quote(folder)}" onclick="return confirm(\'确认执行这 '
-                 f'{len(ren)} 个重命名？\')">确认执行重命名</a>' if ren else "")
+        gobtn = (f'<form method=post action=/admin/normalize/run class=goform '
+                 f'onsubmit="return confirm(\'确认执行这 {len(ren)} 个重命名？\')">'
+                 f'<input type=hidden name=token value="{ADMIN_TOKEN}">'
+                 f'<input type=hidden name=folder value="{html.escape(folder)}">'
+                 f'<button type=submit class=cta>确认执行重命名</button></form>' if ren else "")
     fopts = (f'<option value="all"{" selected" if folder == "all" else ""}>全部文件夹</option>'
              f'<option value="__root__"{" selected" if folder == "__root__" else ""}>未分类</option>'
              + folder_options(folder))
@@ -3040,12 +4853,13 @@ def admin_normalize():
             .replace("__BACK__", f"folder={quote(folder)}"))
     return no_store(Response(page, mimetype="text/html"))
 
-@app.get("/admin/normalize/run")
+@app.post("/admin/normalize/run")
 def admin_normalize_run():
-    """执行批量规范化(预览页确认后触发); 完成后回管理页并弹窗摘要"""
+    """执行批量规范化(预览页确认后触发); 完成后回管理页并弹窗摘要。
+    只接受 POST: 改的是真实文件名, 不能被 GET 预取误触发。"""
     if not is_admin():
         abort(401)
-    folder = norm_folder(request.args.get("folder"))
+    folder = norm_folder(request.form.get("folder"))
     pairs = load_roster_pairs()
     done, kept = 0, 0
     for rel, fn, p in folder_files(folder):
@@ -3056,7 +4870,7 @@ def admin_normalize_run():
         else:
             kept += 1
     msg = f"文件名规范化完成：重命名 {done} 个，保持不变 {kept} 个。"
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}"
+    return redirect(f"/admin?folder={quote(folder)}"
                     f"&warn={quote(msg)}")
 
 def resolve_rel(rel: str):
@@ -3084,16 +4898,19 @@ def admin_download(rel):
         abort(404)
     return send_file(p, as_attachment=True)
 
-@app.get("/admin/delete/<path:rel>")
-def admin_delete(rel):
+@app.post("/admin/delete")
+def admin_delete():
+    """删除单个文件。只接受 POST + 表单: 原来的 GET 链接会被浏览器预取/
+    扫描器跟随, 一次误访问就真的把文件删了。"""
     if not is_admin():
         abort(401)
+    rel = (request.form.get("rel") or "").strip()
     p = resolve_rel(rel)
     if p:
         os.remove(p)
     # 删除后直接回到原筛选状态的管理页, 不停留
-    folder = norm_folder(request.args.get("folder"))
-    return redirect(f"/admin?token={ADMIN_TOKEN}&folder={quote(folder)}")
+    folder = norm_folder(request.form.get("folder"))
+    return redirect(f"/admin?folder={quote(folder)}")
 
 def _hold_awake():
     """(仅 macOS) 服务运行时顺手持有「禁止空闲睡眠」断言(caffeinate -i -s -w 本进程 PID):
@@ -3136,6 +4953,545 @@ def _ensure_cert(cert: str, key: str) -> bool:
     return os.path.exists(cert) and os.path.exists(key)
 
 
+# ==================== JSON API (schema 1) ====================
+# 供 Android App 调用的纯 JSON 接口。只做序列化与鉴权,
+# 业务逻辑全部复用上面的函数, 不改动任何现有 HTML 路由。
+API_SCHEMA = 1
+
+
+def _api(data, status=200):
+    return Response(json.dumps(data, ensure_ascii=False),
+                    status=status, mimetype="application/json")
+
+
+def _err(code, msg, status=400):
+    return _api({"ok": False, "error": {"code": code, "message": msg}}, status)
+
+
+def _api_token():
+    h = request.headers.get("Authorization", "")
+    if h.lower().startswith("bearer "):
+        return h[7:].strip()
+    return (request.headers.get("X-Token") or
+            request.values.get("token") or "").strip()
+
+
+def _admin_guard():
+    """管理接口统一鉴权; 通过返回 None, 失败返回 JSON 401"""
+    if _api_token() != ADMIN_TOKEN:
+        return _err("unauthorized", "缺少或无效的管理令牌", 401)
+    return None
+
+
+def _safe_path(rel_path: str):
+    """把 uploads/xxx 或 xxx/yyy 解析成绝对路径, 并挡住路径穿越"""
+    raw = (rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not raw:
+        return None
+    full = os.path.abspath(os.path.join(UPLOAD_DIR, raw))
+    if not full.startswith(os.path.abspath(UPLOAD_DIR) + os.sep):
+        return None
+    return full
+
+
+@app.get("/api/ping")
+def api_ping():
+    return _api({"ok": True, "schema": API_SCHEMA,
+                 "app": "homework-dropbox", "time": int(time.time())})
+
+
+@app.get("/api/folders")
+def api_folders():
+    """文件夹列表(含创建年月与文件数)+ 出现过的年份"""
+    out = []
+    _extmap = load_folder_exts()
+    for d in list_folders():
+        try:
+            cnt = sum(1 for x in os.listdir(os.path.join(UPLOAD_DIR, d))
+                      if os.path.isfile(os.path.join(UPLOAD_DIR, d, x))
+                      and not x.startswith("."))
+        except OSError:
+            cnt = 0
+        out.append({"name": d, "ym": folder_ym(d), "count": cnt,
+                    "deadline": deadline_md(d),
+                    "deadlineTs": deadline_ts(d),
+                    "closed": folder_closed(d),
+                    "allowedExt": _extmap.get(d, [])})
+    years = sorted({f["ym"][:4] for f in out if f["ym"]}, reverse=True)
+    return _api({"ok": True, "folders": out, "years": years,
+                 "defaultFolder": default_folder()})
+
+
+@app.get("/api/meta")
+def api_meta():
+    """同学端首屏需要的公共信息: 公告 / 上限 / 模板 / 班级 / 备案号"""
+    cfg = load_config()
+    ann = load_announcement()
+    icp, police = "", ""
+    try:
+        icp = open(os.path.join(DATA_DIR, ".icp"), encoding="utf-8").read().strip()
+    except OSError:
+        pass
+    try:
+        police = open(os.path.join(DATA_DIR, ".police"), encoding="utf-8").read().strip()
+    except OSError:
+        pass
+    return _api({"ok": True,
+                 "announcement": ann or {},
+                 "defaultClass": load_default_class(),
+                 "template": cfg["template"],
+                 "recognize": bool(cfg.get("recognize")),
+                 "normalize": bool(cfg.get("normalize")),
+                 "maxMb": cfg["max_mb"], "maxFiles": 1,
+                 "icp": icp, "police": police})
+
+
+@app.get("/api/names")
+def api_names():
+    """名单(姓名 + 班级), 供 App 选姓名用。
+    注意: 不下发学号 —— 匿名客户端拿到 学号+姓名 就能拼出规范化文件名,
+    配合任何下载入口即可定位到具体某人的作业。学号只在带令牌的管理接口里出现。"""
+    triples = []
+    try:
+        triples = parse_roster_full(open(ROSTER_FILE, encoding="utf-8").read())
+    except OSError:
+        pass
+    dflt = load_default_class()
+    names = [{"name": n, "cls": (c or dflt)} for n, _s, c in triples]
+    return _api({"ok": True, "names": names, "total": len(names)})
+
+
+@app.post("/api/upload/check")
+def api_upload_check():
+    """上传前查重: 与网页版完全同源"""
+    folder = (request.form.get("folder") or "").strip()[:64]
+    if folder:
+        folder = safe_name(folder)
+        if folder not in list_folders():
+            return _err("folder_not_found", "文件夹不存在", 404)
+    target = os.path.join(UPLOAD_DIR, folder) if folder else UPLOAD_DIR
+    name = safe_name(request.form.get("name") or "")
+    if not name:
+        return _err("bad_name", "缺少文件名")
+    pairs = load_roster_pairs()
+    chosen = (request.form.get("chosen") or "").strip()[:32]
+    who = identity_of(name, pairs, chosen)
+    existing = [os.path.basename(p) for p in student_files_in(target, name, pairs, chosen)]
+    return _api({"ok": True, "dup": bool(existing),
+                 "student": who[0] if who else "",
+                 "existing": existing, "new": name})
+
+
+@app.post("/api/upload")
+def api_upload():
+    """上传(与网页 /upload 同逻辑), 额外返回是否改名"""
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return _err("no_file", "没有收到文件")
+    folder = (request.form.get("folder") or "").strip()[:64]
+    if not folder:
+        return _err("no_folder", "请先选择文件夹")
+    folder = safe_name(folder)
+    if folder not in list_folders():
+        return _err("folder_not_found", "文件夹不存在", 404)
+    if not is_admin() and folder_closed(folder):
+        return _err("deadline", f"该文件夹已于 {deadline_md(folder)} 截止，不能再上传", 403)
+    target = os.path.join(UPLOAD_DIR, folder)
+    name = safe_name(f.filename)
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    if ext in BLOCKED_EXT:
+        return _err("bad_ext", "不支持的文件类型：." + ext, 400)
+    if not is_admin():
+        _exts = load_folder_exts().get(folder, [])
+        if _exts and ("." + ext) not in _exts:
+            return _err("bad_ext", ext_reject_msg(_exts, ext), 400)
+    _ok, _real = validate_content(f, ext)
+    if not _ok:
+        return _err("bad_content", content_reject_msg(_real, ext), 400)
+    _stem, _ = os.path.splitext(name)
+    if ext:
+        name = _stem + "." + ext
+    chosen = (request.form.get("chosen") or "").strip()[:32]
+    replace_mode = (request.form.get("replace") or "") == "1"
+    path = os.path.join(target, name)
+    pairs = load_roster_pairs()
+    dups = student_files_in(target, name, pairs, chosen)
+    if dups and not replace_mode:
+        first = os.path.basename(dups[0])
+        return _api({
+            "ok": False,
+            "error": {"code": "duplicate",
+                      "message": f"你已经在该文件夹上传了「{first}」，请问该新文件要如何处理？"},
+            "duplicate": {"new": name,
+                          "existing": [os.path.basename(x) for x in dups]}
+        }, 409)
+    if replace_mode:
+        for pf in dups:
+            try:
+                os.remove(pf)
+            except OSError:
+                pass
+    elif os.path.exists(path):
+        stem, ext = os.path.splitext(name)
+        n = 1
+        while os.path.exists(path):
+            name = f"{stem}({n}){ext}"
+            path = os.path.join(target, name)
+            n += 1
+    f.save(path)
+    final = auto_normalize(target, name, chosen)
+    return _api({"ok": True, "name": final, "renamed": final != name,
+                 "folder": folder})
+
+
+@app.post("/api/login")
+def api_login():
+    """App 登录: 账号固定 admin, 校验密码 = 管理令牌"""
+    ip = client_ip()
+    now = time.time()
+    fails = {k: [t for t in v if now - t < LOGIN_WINDOW]
+             for k, v in _fail_load().items() if isinstance(v, list)}
+    hist = fails.get(ip, [])
+    if len(hist) >= LOGIN_MAX_FAIL:
+        return _err("too_many_attempts", "尝试次数过多，请 1 分钟后再试", 429)
+    pwd = (request.form.get("password") or "").strip()
+    if pwd and pwd == ADMIN_TOKEN:
+        fails.pop(ip, None)
+        _fail_save(fails)
+        return _api({"ok": True, "token": ADMIN_TOKEN, "account": "admin"})
+    hist.append(now)
+    fails[ip] = hist
+    _fail_save(fails)
+    time.sleep(0.5)
+    return _err("bad_password", "密码错误", 401)
+
+
+@app.get("/api/admin/files")
+def api_admin_files():
+    """文件列表; 支持 folder / 关键词 q / 分页"""
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.args.get("folder"))
+    q = (request.args.get("q") or "").strip().lower()
+    try:
+        limit = max(1, min(500, int(request.args.get("limit") or 200)))
+    except ValueError:
+        limit = 200
+    try:
+        offset = max(0, int(request.args.get("offset") or 0))
+    except ValueError:
+        offset = 0
+    rows = []
+    for rel, fn, p, mt, sz in iter_all_files():
+        if not match_folder(rel, folder):
+            continue
+        if q and not all(k in fn.lower() for k in q.split()):
+            continue
+        rows.append({"rel": rel, "name": fn, "path": (rel + "/" + fn) if rel else fn,
+                     "size": sz, "mtime": int(mt)})
+    total = len(rows)
+    page = rows[offset:offset + limit]
+    return _api({"ok": True, "folder": folder, "total": total,
+                 "offset": offset, "limit": limit, "files": page})
+
+
+@app.delete("/api/admin/file")
+@app.post("/api/admin/file/delete")
+def api_admin_delete():
+    g = _admin_guard()
+    if g:
+        return g
+    rel = request.values.get("path") or ""
+    full = _safe_path(rel)
+    if not full or not os.path.isfile(full):
+        return _err("not_found", "文件不存在", 404)
+    try:
+        os.remove(full)
+    except OSError:
+        return _err("delete_failed", "删除失败", 500)
+    return _api({"ok": True})
+
+
+@app.get("/api/admin/download")
+def api_admin_download():
+    g = _admin_guard()
+    if g:
+        return g
+    rel = request.values.get("path") or ""
+    full = _safe_path(rel)
+    if not full or not os.path.isfile(full):
+        return _err("not_found", "文件不存在", 404)
+    resp = send_file(full, as_attachment=True,
+                     download_name=os.path.basename(full))
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@app.get("/api/admin/zip")
+def api_admin_zip():
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.args.get("folder"))
+    fs = folder_files(folder)
+    if not fs:
+        return _err("empty", "该文件夹下没有文件", 404)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel, fn, p in fs:
+            z.write(p, (rel + "/" + fn) if rel else fn)
+    buf.seek(0)
+    tag = "全部" if folder == "all" else (folder if folder != "__root__" else "未分类")
+    return send_file(buf, mimetype="application/zip", as_attachment=True,
+                     download_name="作业_%s_%s.zip" % (tag, today_str()))
+
+
+@app.get("/api/admin/report")
+def api_admin_report():
+    """核对报告: 应交 / 已交 / 未交 / 免交 / 无法识别"""
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.args.get("folder"))
+    if folder in ("all", "__root__"):
+        return _err("bad_folder", "核对必须指定具体文件夹")
+    roster = load_roster()
+    pairs = load_roster_pairs()
+    files = [(rel, fn, p, mt, sz) for rel, fn, p, mt, sz in iter_all_files()
+             if match_folder(rel, folder)]
+    submitted, matched, unknown = match_roster(roster, files, pairs)
+    exempt = exempt_of(folder, roster)
+    exset = set(exempt)
+    effective = [x for x in roster if x not in exset]
+    ok = [x for x in effective if x in submitted]
+    miss = [x for x in effective if x not in submitted]
+    return _api({"ok": True, "folder": folder,
+                 "total": len(effective), "submitted": len(ok),
+                 "missing": len(miss), "exempt": exempt,
+                 "missingNames": miss,
+                 "submittedNames": ok,
+                 "unknown": [{"rel": r, "name": f} for r, f in unknown]})
+
+
+@app.post("/api/admin/exempt")
+def api_admin_exempt():
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.values.get("folder"))
+    if folder in ("all", "__root__"):
+        return _err("bad_folder", "免交名单只能按具体文件夹设置")
+    names = request.values.getlist("names") or []
+    data = load_exempt()
+    data[folder] = [str(n).strip() for n in names if str(n).strip()]
+    save_exempt(data)
+    return _api({"ok": True, "exempt": data[folder]})
+
+
+@app.get("/api/admin/settings")
+def api_admin_get_settings():
+    g = _admin_guard()
+    if g:
+        return g
+    cfg = load_config()
+    return _api({"ok": True,
+                 "recognize": bool(cfg.get("recognize")),
+                 "normalize": bool(cfg.get("normalize")),
+                 "template": cfg["template"],
+                 "maxMb": cfg["max_mb"], "maxFiles": 1,
+                 "defaultClass": load_default_class(),
+                 "folderTemplates": load_folder_tpls(),
+                 "folderDeadlines": load_folder_deadlines(),
+                 "folderExts": load_folder_exts()})
+
+
+@app.post("/api/admin/settings")
+def api_admin_save_settings():
+    g = _admin_guard()
+    if g:
+        return g
+    cfg = load_config()
+    if "recognize" in request.form:
+        cfg["recognize"] = request.form.get("recognize") in ("1", "true", "on")
+    if "normalize" in request.form:
+        cfg["normalize"] = request.form.get("normalize") in ("1", "true", "on")
+    if not cfg["recognize"]:
+        cfg["normalize"] = False
+    tpl = (request.form.get("template") or "").strip()[:120]
+    if tpl and template_valid(tpl):
+        cfg["template"] = tpl
+    if "maxMb" in request.form:
+        cfg["max_mb"] = _clamp(request.form.get("maxMb"), 10, 5000, cfg["max_mb"])
+    save_config(cfg)
+    if "defaultClass" in request.form:
+        save_default_class(request.form.get("defaultClass") or "")
+    return _api({"ok": True, "settings": load_config()})
+
+
+@app.get("/api/admin/roster")
+def api_admin_roster():
+    g = _admin_guard()
+    if g:
+        return g
+    try:
+        triples = parse_roster_full(open(ROSTER_FILE, encoding="utf-8").read())
+    except OSError:
+        triples = []
+    dflt = load_default_class()
+    return _api({"ok": True,
+                 "people": [{"name": n, "sid": s, "cls": c or dflt}
+                            for n, s, c in triples]})
+
+
+@app.post("/api/admin/roster")
+def api_admin_roster_save():
+    g = _admin_guard()
+    if g:
+        return g
+    triples = parse_roster_full(request.form.get("text") or "")
+    with open(ROSTER_FILE, "w") as f:
+        f.write("\n".join((f"{n}\t{s}\t{c}" if c else (f"{n}\t{s}" if s else n))
+                          for n, s, c in triples))
+    return _api({"ok": True, "count": len(triples)})
+
+
+@app.get("/api/admin/folders")
+def api_admin_folders():
+    g = _admin_guard()
+    if g:
+        return g
+    _extmap = load_folder_exts()
+    out = [{"name": d, "ym": folder_ym(d),
+            "tpl": load_folder_tpls().get(d, ""),
+            "deadline": deadline_md(d),
+            "deadlineTs": deadline_ts(d),
+            "closed": folder_closed(d),
+            "ext": ",".join(_extmap.get(d, []))} for d in list_folders()]
+    return _api({"ok": True, "folders": out})
+
+
+@app.post("/api/admin/folders")
+def api_admin_folder_add():
+    g = _admin_guard()
+    if g:
+        return g
+    name = safe_name((request.form.get("name") or "").strip())[:32]
+    if not name:
+        return _err("bad_name", "文件夹名不能为空")
+    if name in list_folders():
+        return _err("exists", "文件夹已存在", 409)
+    os.makedirs(os.path.join(UPLOAD_DIR, name), exist_ok=True)
+    set_folder_meta(name)
+    return _api({"ok": True, "name": name, "ym": folder_ym(name)})
+
+
+@app.post("/api/admin/folders/rename")
+def api_admin_folder_rename():
+    g = _admin_guard()
+    if g:
+        return g
+    old = safe_name((request.form.get("old") or "").strip())[:32]
+    new = safe_name((request.form.get("new") or "").strip())[:32]
+    if not old or not new or old == new:
+        return _err("bad_name", "名称不合法")
+    if old not in list_folders():
+        return _err("not_found", "原文件夹不存在", 404)
+    if new in list_folders():
+        return _err("exists", "目标名称已存在", 409)
+    os.rename(os.path.join(UPLOAD_DIR, old), os.path.join(UPLOAD_DIR, new))
+    rename_folder_meta(old, new)
+    move_folder_rules(old, new)
+    return _api({"ok": True, "name": new})
+
+
+@app.delete("/api/admin/folders")
+@app.post("/api/admin/folders/delete")
+def api_admin_folder_delete():
+    g = _admin_guard()
+    if g:
+        return g
+    name = safe_name((request.values.get("name") or "").strip())[:32]
+    if name not in list_folders():
+        return _err("not_found", "文件夹不存在", 404)
+    shutil.rmtree(os.path.join(UPLOAD_DIR, name), ignore_errors=True)
+    drop_folder_meta(name)
+    drop_folder_rules(name)
+    return _api({"ok": True})
+
+
+@app.post("/api/admin/templates")
+def api_admin_template():
+    """设置/清除某个文件夹的专属命名模板"""
+    g = _admin_guard()
+    if g:
+        return g
+    folder = safe_name((request.form.get("folder") or "").strip())[:64]
+    tpl = (request.form.get("template") or "").strip()[:120]
+    if folder not in list_folders():
+        return _err("not_found", "文件夹不存在", 404)
+    if tpl and not template_valid(tpl):
+        return _err("bad_template", "模板必须包含 班级/姓名/学号/文件名称/日期 之一，且不能含非法字符")
+    tpls = load_folder_tpls()
+    if tpl:
+        tpls[folder] = tpl
+    else:
+        tpls.pop(folder, None)
+    save_folder_tpls(tpls)
+    return _api({"ok": True, "folder": folder, "template": tpl})
+
+
+@app.post("/api/admin/announcement")
+def api_admin_announcement():
+    g = _admin_guard()
+    if g:
+        return g
+    text = (request.form.get("text") or "").strip()
+    save_announcement("" if request.form.get("clear") in ("1", "true") else text)
+    return _api({"ok": True, "announcement": load_announcement() or {}})
+
+
+@app.post("/api/admin/normalize/preview")
+def api_admin_norm_preview():
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.form.get("folder"))
+    if folder in ("all", "__root__"):
+        return _err("bad_folder", "请指定具体文件夹")
+    pairs = load_roster_pairs()
+    cfg = load_config()
+    if not (cfg.get("normalize") and cfg.get("recognize")):
+        return _err("disabled", "自动规范化已在设置里关闭")
+    ren, skip = [], []
+    for rel, fn, p in folder_files(folder):
+        new, why = normalize_plan(fn, pairs, p)
+        if new:
+            ren.append({"from": fn, "to": new, "rel": rel})
+        else:
+            skip.append({"name": fn, "reason": REASON_TXT.get(why, why)})
+    return _api({"ok": True, "rename": ren, "skip": skip,
+                 "renameCount": len(ren)})
+
+
+@app.post("/api/admin/normalize/run")
+def api_admin_norm_run():
+    g = _admin_guard()
+    if g:
+        return g
+    folder = norm_folder(request.form.get("folder"))
+    if folder in ("all", "__root__"):
+        return _err("bad_folder", "请指定具体文件夹")
+    pairs = load_roster_pairs()
+    done = 0
+    for rel, fn, p in folder_files(folder):
+        new, why = normalize_plan(fn, pairs, p)
+        if new:
+            os.rename(p, os.path.join(os.path.dirname(p), new))
+            done += 1
+    return _api({"ok": True, "renamed": done})
+
+
 if __name__ == "__main__":
     import argparse
     import ssl
@@ -3172,7 +5528,7 @@ if __name__ == "__main__":
     show_host = "localhost" if args.host in ("0.0.0.0", "::") else args.host
     print("\n" + "=" * 58)
     print(f"  作业收集箱已启动：{scheme}://{show_host}:{args.port}/")
-    print(f"  管理页：{scheme}://{show_host}:{args.port}/admin?token={ADMIN_TOKEN}")
+    print(f"  管理页：{scheme}://{show_host}:{args.port}/admin")
     print(f"  数据目录：{DATA_DIR}")
     print(f"  管理令牌：{TOKEN_FILE}")
     print("=" * 58 + "\n")
