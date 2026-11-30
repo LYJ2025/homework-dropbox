@@ -3667,7 +3667,7 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 <p class=sub>核对范围：__SCOPE____NOTE__</p>
 <div class=cfilter>
  <span class=lbl>文件夹</span>
- <select id=cfolder onchange="location='/admin/check?amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select>
+ <select id=cfolder onchange="location='/admin/check?folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select>
  <select id=cyf title="按年份筛选文件夹">__MYEARS__</select>
  <select id=cym title="按月份筛选文件夹">__MMONTHS__</select>
 </div>
@@ -3807,7 +3807,7 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 <h1>规范文件名</h1>
 <p class=sub>__SCOPE____NOTE__</p>
 <div class="glass tool">
- <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=nfolder onchange="location='/admin/normalize?amp;folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select></span>
+ <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=nfolder onchange="location='/admin/normalize?folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select></span>
  <span class="tsel tsel-ym"><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>年月</label><select id=nyf title="按年份筛选文件夹">__MYEARS__</select><select id=nym title="按月份筛选文件夹">__MMONTHS__</select></span>
 </div>
 <p class=ymhint id=ymhint></p>
