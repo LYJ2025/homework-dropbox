@@ -753,6 +753,27 @@ def folder_closed(folder: str) -> bool:
     dt = deadline_dt(folder)
     return bool(dt and datetime.now() > dt)
 
+def folder_complete(folder: str) -> bool:
+    """该文件夹是否已全部收齐(名单里除免交外都已提交)。
+    名单为空/全部免交不算收齐, 避免规则被误隐藏。"""
+    roster = load_roster()
+    if not roster:
+        return False
+    ex = set(exempt_of(folder, roster))
+    effective = [n for n in roster if n not in ex]
+    if not effective:
+        return False
+    files = [(rel, fn, p, mt, sz) for rel, fn, p, mt, sz in iter_all_files()
+             if match_folder(rel, folder)]
+    submitted, _matched, _unknown = match_roster(roster, files, load_roster_pairs())
+    return all(n in submitted for n in effective)
+
+
+def folder_rule_inactive(folder: str) -> bool:
+    """规则是否已失效: 已过截止时刻 或 已全部收齐。失效的规则从设置列表隐藏,
+    但配置保留; 延后截止/文件变少后自动重新显示。"""
+    return folder_closed(folder) or folder_complete(folder)
+
 def normalize_exts(raw: str):
     """把 '.png,.jpg' 规范化成 ['.png', '.jpg']; 非法返回 ([], 原因)"""
     s = (raw or "").strip().replace("，", ",").replace("；", ",").replace(";", ",")
@@ -4091,7 +4112,7 @@ def admin():
     _ftpls = load_folder_tpls()
     _rows = ""
     for _f in list_folders():
-        if _f in _ftpls:
+        if _f in _ftpls and not folder_rule_inactive(_f):
             _rows += (f'<div class=ftplrow>'
                       f'<span class=ftag>{html.escape(_f)}</span>'
                       f'<span class=ftpltpl>{html.escape(_ftpls[_f])}</span>'
@@ -4116,7 +4137,7 @@ def admin():
     _dlrows = ""
     for _f in list_folders():
         _dt = _dls.get(_f, "")
-        if not _dt or folder_closed(_f):
+        if not _dt or folder_rule_inactive(_f):
             continue
         _dlrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
                     f'<span class=ftag>{html.escape(_f)}</span>'
@@ -4144,7 +4165,7 @@ def admin():
     _extrows = ""
     for _f in list_folders():
         _ex = _exts.get(_f, [])
-        if not _ex:
+        if not _ex or folder_rule_inactive(_f):
             continue
         _extrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
                      f'<span class=ftag>{html.escape(_f)}</span>'
