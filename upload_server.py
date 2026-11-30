@@ -1354,12 +1354,9 @@ def _admin_session() -> str:
                     hashlib.sha256).hexdigest()
 
 def is_admin():
-    """Cookie(HttpOnly) 优先; 旧链接/表单里的 token 继续兼容, 不会让收藏夹失效"""
+    """只认 HttpOnly Cookie; 全站不接收任何明文 token 参数或请求头。"""
     cv = request.cookies.get("hw_admin", "")
-    if cv and hmac.compare_digest(cv, _admin_session()):
-        return True
-    tok = request.values.get("token", "") or request.headers.get("X-Token", "")
-    return bool(tok and hmac.compare_digest(tok, ADMIN_TOKEN))
+    return bool(cv and hmac.compare_digest(cv, _admin_session()))
 
 def safe_name(name: str) -> str:
     name = os.path.basename(name or "file")
@@ -2634,7 +2631,7 @@ def index_html(embed: bool = False) -> str:
             .replace("__MAX_MB__", max_mb_v)
             .replace("__MAX_FILES__", max_files_v)
             .replace("__ADMIN_MODE__", admin_mode)
-            .replace("__UPLOAD_TOKEN__", ADMIN_TOKEN if embed else "")
+            .replace("__UPLOAD_TOKEN__", "")
             .replace("__EMBED_CSS__", embed_css))
 
 def upload_pane_parts():
@@ -3001,7 +2998,6 @@ __CHECK_ICON__
 <div id=tabManage>
 <section class="glass panel">
  <form id=ffilter method=get>
-   <input type=hidden name=token value="__TOKEN__">
    <div class="tool" style="padding:0;margin:0">
     <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label>
     <select id=ffolder name=folder>
@@ -3027,7 +3023,6 @@ __FOLDER_OPTS__
 <section class="glass panel">
  <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 16v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/></svg>批量下载（按文件夹打包 ZIP）</h3>
  <form method=get action=/admin/range class=range id=rform>
-  <input type=hidden name=token value="__TOKEN__">
   <span class=lbl><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</span>
   <select name=folder id=dfolder>
    <option value="all"__SEL_DL_ALL__>全部文件夹</option>
@@ -3066,7 +3061,6 @@ __UP_JS__
   <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v4a1 1 0 0 0 1 1h2l5.5 4V5L7 9H5a1 1 0 0 0-1 1Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a9 9 0 0 1 0 12"/></svg>公告栏</h3>
   <p class=sub2>发布后立即显示在同学上传页顶部，支持多行；清空内容再发布 ＝ 撤下公告。</p>
   <form method=post action=/admin/announcement>
-   <input type=hidden name=token value="__TOKEN__">
    <input type=hidden name=folder value="__CURFOLDER__">
    <div class=fld>
     <span class=cap>公告内容</span>
@@ -3094,7 +3088,6 @@ __UP_JS__
   <h3><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>上传设置</h3>
   <p class=sub2>名单识别用于作业核对与重复提交提示；自动规范化用于上传后按模板改名。关掉开关，管理页对应功能入口随之隐藏。</p>
   <form method=post action=/admin/settings id=cfgform>
-   <input type=hidden name=token value="__TOKEN__">
    <input type=hidden name=folder value="__CURFOLDER__">
    <div class=sw>
     <label><input type=checkbox name=recognize value=1 id=recOn __RECON__> 启用「名单识别」（作业核对 · 重复提交提示）</label>
@@ -3137,7 +3130,6 @@ __UP_JS__
  <p class=sub2>默认用上面的全局模板。某个文件夹有特殊要求时在这里单独指定，例如马原作业要「班级 姓名 学号」；该文件夹的上传改名、批量规范、核对识别都会按它走。<b>模板留空保存 = 清除该文件夹的规则</b>，回到全局模板。</p>
  <div class=ftpllist style="display:flex;flex-direction:column;gap:6px;margin:2px 0 16px">__FTPL_ROWS__</div>
  <form method=post action=/admin/folder_tpl>
-  <input type=hidden name=token value="__TOKEN__">
   <input type=hidden name=folder value="__CURFOLDER__">
   <div class=fld>
    <span class=cap>文件夹</span>
@@ -3165,7 +3157,6 @@ __UP_JS__
  __DEADLINE_ERR__
  <div class=ftpllist id=dlrows>__DEADLINE_ROWS__<div class=ftplnone id=dlrowsEmpty style="display:none">当前年月还没有设置截止时间的文件夹</div></div>
  <form method=post action=/admin/folder_deadline id=dlform>
-  <input type=hidden name=token value="__TOKEN__">
   <input type=hidden name=folder value="__CURFOLDER__">
   <div class=dlbar>
    <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=dlfolder name=dl_folder>__DEADLINE_FOLDER_OPTS__</select></span>
@@ -3252,7 +3243,6 @@ __UP_JS__
  __EXT_WARN__
  <div class=ftpllist id=extrows>__EXT_ROWS__<div class=ftplnone id=extrowsEmpty style="display:none">当前年月还没有设置格式限制的文件夹</div></div>
  <form method=post action=/admin/folder_ext id=extform>
-  <input type=hidden name=token value="__TOKEN__">
   <input type=hidden name=folder value="__CURFOLDER__">
   <div class=dlbar>
    <span class=tsel><label><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2Z"/></svg>文件夹</label><select id=extfolder name=ext_folder>__EXT_FOLDER_OPTS__</select></span>
@@ -3339,7 +3329,6 @@ __NORM_BTN__
 </div>
 __WARN__
 <script>
-const T='__TOKEN__';
 const ffolder=document.getElementById('ffolder');
 // 文件夹变化即自动筛选
 ffolder.onchange=()=>document.getElementById('ffilter').submit();
@@ -3390,8 +3379,7 @@ ffolder.onchange=()=>document.getElementById('ffilter').submit();
  if(!cnt){fy.value='all';fm.value='all';render()}
 })();
 function goBack(act,name){
- let u='/admin/folder/'+act+'?token='+T
-  +'&folder='+encodeURIComponent(ffolder.value);
+ let u='/admin/folder/'+act+'?folder='+encodeURIComponent(ffolder.value);
  if(name)u+='&name='+encodeURIComponent(name);
  location=u;}
 function addFolder(){const n=prompt('新文件夹名称：');
@@ -3400,8 +3388,7 @@ function renFolder(){const f=ffolder.value;
  if(f==='all'||f==='__root__'){alert('请先在筛选中选择要重命名的具体文件夹');return;}
  const n=prompt('把文件夹「'+f+'」重命名为：',f);
  if(!n||!n.trim()||n.trim()===f)return;
- location='/admin/folder/rename?token='+T
-  +'&name='+encodeURIComponent(f)
+ location='/admin/folder/rename?name='+encodeURIComponent(f)
   +'&new='+encodeURIComponent(n.trim())
   +'&folder='+encodeURIComponent(f);}
 const TRASH_ICO='<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15"/><path d="M9.5 7V5.2a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V7"/><path d="M6.5 7 7.5 20h9L17.5 7"/><path d="M10 11v5"/><path d="M14 11v5"/></svg>';
@@ -3576,7 +3563,6 @@ textarea:focus{border-color:rgba(90,124,255,.8);box-shadow:0 0 0 3px rgba(90,124
 <h1>应交名单</h1>
 <p class=sub>当前名单共 <b>__CNT__</b> 人，其中 <b>__IDCNT__</b> 人有学号 · 每行一个同学，格式「姓名 学号」或「学号 姓名」</p>
 <form method=post action=/admin/roster>
- <input type=hidden name=token value="__TOKEN__">
  <input type=hidden name=folder value="__FOLDER__">
  <div class="glass panel"><textarea name=names placeholder="每行一个同学，例如：&#10;张三 20260000000001&#10;20260000000002 李四">__NAMES__</textarea></div>
  <div class=acts>
@@ -3731,7 +3717,6 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
  <details class=exwrap>
   <summary>编辑免交名单（勾选后保存）</summary>
   <form method=post action=/admin/exempt>
-   <input type=hidden name=token value="__TOKEN__">
    <input type=hidden name=folder value="__CURFOLDER__">
    <div class=exgrid>__EXCHECKS__</div>
    <div class=exbtns><button class=cta type=submit>保存免交名单</button></div>
@@ -4047,7 +4032,7 @@ def admin():
                  f"<div class=facts>"
                  f"<a class=btn href='{href_dl}'><svg class='svgico' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4.5v11'/><path d='m7.5 10.5 4.5 4.5 4.5-4.5'/><path d='M4.5 16v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3'/></svg>下载</a>"
                  f"<form method=post action=/admin/delete class=fdelform onsubmit=\"return confirm('确定删除该文件?')\">"
-                 f"<input type=hidden name=token value=\"{ADMIN_TOKEN}\">"
+                 f'<input type=hidden name=token value="">'
                  f"<input type=hidden name=rel value=\"{html.escape(rel_path)}\">"
                  f"<input type=hidden name=folder value=\"{html.escape(folder)}\">"
                  f"<button type=submit class=\"btn danger\">删除</button></form>"
@@ -4069,8 +4054,7 @@ def admin():
     # 批量下载"无文件"等提示: 回到本页后以 alert 弹窗呈现, 不跳独立页面
     warn = (request.args.get("warn") or "").strip()[:300]
     warn_js = ("<script>alert(" + json.dumps(warn) + ");"
-               "history.replaceState(null,'',location.pathname+'?token="
-               + ADMIN_TOKEN + "');</script>") if warn else ""
+               "history.replaceState(null,'',location.pathname);</script>") if warn else ""
     roster = load_roster()
     roster_pairs = load_roster_pairs()
     id_cnt = sum(1 for _, s in roster_pairs if s)
@@ -4083,7 +4067,7 @@ def admin():
     _rec = _cfg.get("recognize", True)
     _norm = _cfg.get("normalize", True) and _rec
     norm_btn = (f'   <a class="btn" href="/admin/normalize'
-                f'?folder={quote(folder)}"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a9 9 0 0 1 1.8 4.7A9 9 0 0 1 18.5 10a9 9 0 0 1-4.7 1.8A9 9 0 0 1 12 16.5a9 9 0 0 1-1.8-4.7A9 9 0 0 1 5.5 10a9 9 0 0 1 4.7-1.8A9 9 0 0 1 12 3.5Z"/><path d="M18.5 16.5c.3.9.9 1.5 1.8 1.8-.9.3-1.5.9-1.8 1.8-.3-.9-.9-1.5-1.8-1.8.9-.3 1.5-.9 1.8-1.8Z"/></svg>规范文件名</a>' if _norm else '')
+                f'&folder={quote(folder)}"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a9 9 0 0 1 1.8 4.7A9 9 0 0 1 18.5 10a9 9 0 0 1-4.7 1.8A9 9 0 0 1 12 16.5a9 9 0 0 1-1.8-4.7A9 9 0 0 1 5.5 10a9 9 0 0 1 4.7-1.8A9 9 0 0 1 12 3.5Z"/><path d="M18.5 16.5c.3.9.9 1.5 1.8 1.8-.9.3-1.5.9-1.8 1.8-.3-.9-.9-1.5-1.8-1.8.9-.3 1.5-.9 1.8-1.8Z"/></svg>规范文件名</a>' if _norm else '')
     _chk_svg = ('<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
                 '<rect x="6" y="4.5" width="12" height="16" rx="2.2"/>'
@@ -4091,7 +4075,7 @@ def admin():
                 '<path d="m9 13 2 2 4-4.5"/></svg>')
     check_icon = (f'<button type=button class=ticbtn id=btnCheck title="作业核对" '
                   f'onclick="location=\'/admin/check'
-                  f'?folder={quote(folder)}\'">{_chk_svg}</button>'
+                  f'&folder={quote(folder)}\'">{_chk_svg}</button>'
                   if _rec else '')
     if not _rec:
         check_hint = ('名单识别已在「设置」里关闭——开启后右上角出现核对入口，'
@@ -4113,7 +4097,7 @@ def admin():
                       f'<span class=ftpltpl>{html.escape(_ftpls[_f])}</span>'
                       f'<form method=post action=/admin/folder_tpl class=ftplxform '
                       f'onsubmit="return confirm(\'取消该文件夹的单独命名规则，恢复全局模板？\')">'
-                      f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                      f'<input type=hidden name=token value="">'
                       f'<input type=hidden name=folder value="{html.escape(folder)}">'
                       f'<input type=hidden name=tpl_folder value="{html.escape(_f)}">'
                       f'<input type=hidden name=tpl_value value="">'
@@ -4139,7 +4123,7 @@ def admin():
                     f'<span class=ftpltpl>截止 {html.escape(deadline_text(_dt))}</span>'
                     f'<form method=post action=/admin/folder_deadline class=ftplxform '
                     f'onsubmit="return confirm(\'取消该文件夹的截止时间？\')">'
-                    f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                    f'<input type=hidden name=token value="">'
                     f'<input type=hidden name=folder value="{html.escape(folder)}">'
                     f'<input type=hidden name=dl_folder value="{html.escape(_f)}">'
                     f'<input type=hidden name=action value=clear>'
@@ -4167,7 +4151,7 @@ def admin():
                      f'<span class=ftpltpl>允许 {html.escape(", ".join(_ex))}</span>'
                      f'<form method=post action=/admin/folder_ext class=ftplxform '
                      f'onsubmit="return confirm(\'清除该文件夹的格式限制（恢复为不限制）？\')">'
-                     f'<input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">'
+                     f'<input type=hidden name=token value="">'
                      f'<input type=hidden name=folder value="{html.escape(folder)}">'
                      f'<input type=hidden name=ext_folder value="{html.escape(_f)}">'
                      f'<input type=hidden name=action value=clear>'
@@ -4201,7 +4185,7 @@ def admin():
             ext_warn = (f'<p class=note style="display:block;color:#8a5a00">'
                         f'当前文件夹有 <b>{len(_bad)}</b> 个旧文件不符合格式，'
                         f'<a href="/admin/folder_ext/review'
-                        f'?folder={quote(folder)}">点此处理</a>。</p>')
+                        f'&folder={quote(folder)}">点此处理</a>。</p>')
     _my, _mm = ym_options()
     up_css, up_body, up_js = upload_pane_parts()
     page = (ADMIN_TPL
@@ -4245,8 +4229,7 @@ def admin():
             .replace("__SEL_DL_ROOT__", sel_root)
             .replace("__FOLDER_OPTS__", folder_options(folder))
             .replace("__DL_FOLDER_OPTS__", folder_options(folder))
-            .replace("__ROWS__", rows)
-            .replace("__TOKEN__", ADMIN_TOKEN))
+            .replace("__ROWS__", rows))
     return no_store(Response(page, mimetype="text/html"))
 
 def _back_query():
@@ -4408,11 +4391,11 @@ h1{{font-size:26px;margin-bottom:10px}}
  <div class=acts>
   <form method=post action=/admin/folder_ext/delete_illegal
         onsubmit="return confirm('确定删除这 {len(bad)} 个文件？不可恢复')">
-   <input type=hidden name=token value="{html.escape(ADMIN_TOKEN)}">
+   <input type=hidden name=token value="">
    <input type=hidden name=folder value="{html.escape(folder)}">
    <button type=submit class="btn danger">删除这些文件</button>
   </form>
-  <a class=cta href="/admin?token={html.escape(ADMIN_TOKEN)}&folder={quote(folder)}&extkeep=1">保留这些文件</a>
+  <a class=cta href="/admin?folder={quote(folder)}&extkeep=1">保留这些文件</a>
  </div>
 </div>
 </div></html>"""
@@ -4493,7 +4476,6 @@ def admin_roster():
             .replace("__CNT__", str(len(pairs)))
             .replace("__IDCNT__", str(sum(1 for _, s in pairs if s)))
             .replace("__NAMES__", html.escape(text))
-            .replace("__TOKEN__", ADMIN_TOKEN)
             .replace("__FOLDER__", folder)
             .replace("__BACK__", f"folder={quote(folder)}"))
     return no_store(Response(page, mimetype="text/html"))
@@ -4522,7 +4504,7 @@ def admin_check():
         return no_store(Response(
             "<!doctype html><meta charset=utf-8><script>alert("
             + json.dumps("还没有任何文件夹，无法核对。请先在管理页新建文件夹并上传作业。")
-            + ");location='/admin?token=" + ADMIN_TOKEN + "';</script>",
+            + ");location='/admin';</script>",
             mimetype="text/html"))
     folder = request.args.get("folder") or ""
     if folder not in folders:
@@ -4540,7 +4522,7 @@ def admin_check():
         return no_store(Response(
             "<!doctype html><meta charset=utf-8><script>alert("
             + json.dumps("还没有设置应交名单。请先回到管理页点「编辑名单」导入全班姓名。")
-            + ");location='/admin?token=" + ADMIN_TOKEN + "';</script>",
+            + ");location='/admin';</script>",
             mimetype="text/html"))
     files = []
     for rel, fn, p, mt, sz in iter_all_files():
@@ -4629,7 +4611,6 @@ def admin_check():
             .replace("__EXCHIPS__", exchips)
             .replace("__EXCHECKS__", exchecks)
             .replace("__CURFOLDER__", html.escape(folder))
-            .replace("__TOKEN__", ADMIN_TOKEN)
             .replace("__BACK__", f"folder={quote(folder)}"))
     return no_store(Response(page, mimetype="text/html"))
 
@@ -4756,7 +4737,7 @@ def admin_normalize():
                    '认不出是谁的、命中多个姓名的（如小组作业）会保持原样，列在下方「保持不变」里。</div>')
         gobtn = (f'<form method=post action=/admin/normalize/run class=goform '
                  f'onsubmit="return confirm(\'确认执行这 {len(ren)} 个重命名？\')">'
-                 f'<input type=hidden name=token value="{ADMIN_TOKEN}">'
+                 f'<input type=hidden name=token value="">'
                  f'<input type=hidden name=folder value="{html.escape(folder)}">'
                  f'<button type=submit class=cta>确认执行重命名</button></form>' if ren else "")
     fopts = (f'<option value="all"{" selected" if folder == "all" else ""}>全部文件夹</option>'
@@ -4775,7 +4756,6 @@ def admin_normalize():
             .replace("__RENBOX__", renbox)
             .replace("__SKIPSEC__", skipsec)
             .replace("__GOBTN__", gobtn)
-            .replace("__TOKEN__", ADMIN_TOKEN)
             .replace("__BACK__", f"folder={quote(folder)}"))
     return no_store(Response(page, mimetype="text/html"))
 
@@ -4903,9 +4883,9 @@ def _api_token():
 
 
 def _admin_guard():
-    """管理接口统一鉴权; 通过返回 None, 失败返回 JSON 401"""
-    if _api_token() != ADMIN_TOKEN:
-        return _err("unauthorized", "缺少或无效的管理令牌", 401)
+    """管理接口统一鉴权: 只认登录 Cookie; 通过返回 None, 失败返回 JSON 401"""
+    if not is_admin():
+        return _err("unauthorized", "请先登录管理员账号", 401)
     return None
 
 
@@ -5074,7 +5054,10 @@ def api_login():
     if pwd and pwd == ADMIN_TOKEN:
         fails.pop(ip, None)
         _fail_save(fails)
-        return _api({"ok": True, "token": ADMIN_TOKEN, "account": "admin"})
+        resp = _api({"ok": True, "account": "admin"})
+        resp.set_cookie("hw_admin", _admin_session(), max_age=30 * 86400,
+                        httponly=True, samesite="Lax", secure=request.is_secure)
+        return resp
     hist.append(now)
     fails[ip] = hist
     _fail_save(fails)
