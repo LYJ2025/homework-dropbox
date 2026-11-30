@@ -1225,6 +1225,87 @@ def identify(fn: str, pairs):
             return hit[0], "ok-old"
     return None, "unknown"
 
+def _xlsx_col(n: int) -> str:
+    """0-based 列号 -> Excel 列字母"""
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _xlsx_cell(col: int, row: int, text: str = "", bold: bool = False) -> str:
+    """生成一个 inlineStr 单元格; row 为 1-based"""
+    ref = f"{_xlsx_col(col)}{row}"
+    if bold:
+        style = ' s="1"'
+    else:
+        style = ""
+    esc = (html.escape(str(text), quote=True)
+           .replace("\r", "&#13;").replace("\n", "&#10;"))
+    return (f'<c r="{ref}" t="inlineStr"{style}>'
+            f'<is><t xml:space="preserve">{esc}</t></is></c>')
+
+
+def build_xlsx(rows: list) -> bytes:
+    """用纯标准库生成最小 xlsx(单 sheet), rows 为二维字符串列表。
+    第一行为表头(加粗)。不依赖 openpyxl, 本地和服务器都能用。"""
+    sheet_rows = []
+    for ri, row in enumerate(rows, 1):
+        cells = "".join(_xlsx_cell(ci, ri, val, bold=(ri == 1))
+                        for ci, val in enumerate(row))
+        sheet_rows.append(f'<row r="{ri}">{cells}</row>')
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             '<cols><col min="1" max="1" width="10" customWidth="1"/>'
+             '<col min="2" max="2" width="18" customWidth="1"/>'
+             '<col min="3" max="3" width="24" customWidth="1"/>'
+             '<col min="4" max="4" width="34" customWidth="1"/></cols>'
+             '<sheetData>' + "".join(sheet_rows) + '</sheetData></worksheet>')
+    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+              '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+              '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+              '<borders count="1"><border/></borders>'
+              '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+              '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+              '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+              '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+              '</styleSheet>')
+    content_types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>')
+    root_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>')
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="收集情况" sheetId="1" r:id="rId1"/></sheets></workbook>')
+    wb_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", root_rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+        z.writestr("xl/styles.xml", styles)
+    return buf.getvalue()
+
+
 def match_roster(roster, files, pairs=None):
     """核对用匹配: 按 identify 认人, 认不出再退回「文件名含姓名」兜底。
     返回 (submitted: {姓名: [文件名...]}, matched_fns: set, unknown: [(rel,fn)...])"""
@@ -3677,6 +3758,7 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
  <select id=cfolder onchange="location='/admin/check?folder='+encodeURIComponent(this.value)">__FOLDER_OPTS__</select>
  <select id=cyf title="按年份筛选文件夹">__MYEARS__</select>
  <select id=cym title="按月份筛选文件夹">__MMONTHS__</select>
+ <a class="btn" href="__EXPORT_URL__" title="导出 xlsx 统计表">导出统计表</a>
 </div>
 <script>
 (function(){
@@ -4632,8 +4714,51 @@ def admin_check():
             .replace("__EXCHIPS__", exchips)
             .replace("__EXCHECKS__", exchecks)
             .replace("__CURFOLDER__", html.escape(folder))
-            .replace("__BACK__", f"folder={quote(folder)}"))
+            .replace("__BACK__", f"folder={quote(folder)}")
+            .replace("__EXPORT_URL__", "/admin/export_xlsx?folder=" + quote(folder)))
     return no_store(Response(page, mimetype="text/html"))
+
+
+def _clean_folder_title(folder: str) -> str:
+    """去掉文件夹名前导的数字/小数点/空格等, 保留正文。
+    例: "11.23 马原 第一次作业" -> "马原 第一次作业" """
+    return re.sub(r'^[\d.\s]+', '', folder or '').strip()
+
+
+@app.get("/admin/export_xlsx")
+def admin_export_xlsx():
+    """导出核对统计表 xlsx: 未交在前、已交在后, 均按名单顺序; 排除免交。"""
+    if not is_admin():
+        abort(401)
+    folder = norm_folder(request.args.get("folder"))
+    if folder in ("all", "__root__") or folder not in list_folders():
+        abort(400, "请指定具体文件夹")
+    roster = load_roster()
+    pairs = load_roster_pairs()
+    files = [(rel, fn, p, mt, sz) for rel, fn, p, mt, sz in iter_all_files()
+             if match_folder(rel, folder)]
+    submitted, _matched, _unknown = match_roster(roster, files, pairs)
+    exset = set(exempt_of(folder, roster))
+    effective = [n for n in roster if n not in exset]
+    miss = [n for n in effective if n not in submitted]
+    ok = [n for n in effective if n in submitted]
+    sid = dict(pairs)
+    clean = _clean_folder_title(folder)
+    cls = load_default_class()
+    title = f"{cls} {clean} 收集情况"
+    rows = [[title]]
+    rows.append(["序号", "姓名", "学号", "提交情况"])
+    ordered = [("未交", n) for n in miss] + [("已交", n) for n in ok]
+    for i, (status, name) in enumerate(ordered, 1):
+        rows.append([str(i), name, sid.get(name, ""), status])
+    data = build_xlsx(rows)
+    dlname = f"{clean}收集情况.xlsx"
+    # 中文文件名用 RFC5987 编码, 保证浏览器正确保存
+    from urllib.parse import quote as _q
+    resp = Response(data, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    resp.headers["Content-Disposition"] = ("attachment; filename*=UTF-8''" + _q(dlname))
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 @app.post("/admin/exempt")
 def admin_exempt():
