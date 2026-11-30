@@ -1235,45 +1235,101 @@ def _xlsx_col(n: int) -> str:
     return s
 
 
-def _xlsx_cell(col: int, row: int, text: str = "", bold: bool = False) -> str:
-    """生成一个 inlineStr 单元格; row 为 1-based"""
+def _xlsx_cell(col: int, row: int, text: str = "", style: int = 0) -> str:
+    """inlineStr 单元格, style 对应 styles.xml 的 cellXfs 下标"""
     ref = f"{_xlsx_col(col)}{row}"
-    if bold:
-        style = ' s="1"'
-    else:
-        style = ""
     esc = (html.escape(str(text), quote=True)
            .replace("\r", "&#13;").replace("\n", "&#10;"))
-    return (f'<c r="{ref}" t="inlineStr"{style}>'
+    return (f'<c r="{ref}" s="{style}" t="inlineStr">'
             f'<is><t xml:space="preserve">{esc}</t></is></c>')
 
 
 def build_xlsx(rows: list) -> bytes:
-    """用纯标准库生成最小 xlsx(单 sheet), rows 为二维字符串列表。
-    第一行为表头(加粗)。不依赖 openpyxl, 本地和服务器都能用。"""
+    """纯标准库生成带样式的单 sheet xlsx。
+    rows: [(文本列表, 行类型)] —— 行类型: title/group_miss/group_ok/header/data。
+    不依赖 openpyxl, 本地和服务器都能用。"""
     sheet_rows = []
-    for ri, row in enumerate(rows, 1):
-        cells = "".join(_xlsx_cell(ci, ri, val, bold=(ri == 1))
-                        for ci, val in enumerate(row))
-        sheet_rows.append(f'<row r="{ri}">{cells}</row>')
+    merges = []
+    NC = 3  # 三列: 姓名/学号/提交情况
+    ri = 0
+    for item in rows:
+        if isinstance(item, tuple):
+            vals, kind = item
+        else:
+            vals, kind = item, "data"
+        ri += 1
+        if kind == "title":
+            style = 1       # 大标题: 16号粗体居中
+            ht = 34
+        elif kind == "group_miss":
+            style = 2       # 未交分组: 橙底粗体
+            ht = 24
+        elif kind == "group_ok":
+            style = 3       # 已交分组: 绿底粗体
+            ht = 24
+        elif kind == "header":
+            style = 4       # 列标题: 蓝底粗体居中
+            ht = 24
+        else:
+            style = 0       # 数据: 普通+边框
+            ht = 21
+        # 分组标题占满整行 -> 合并单元格
+        if kind in ("title", "group_miss", "group_ok"):
+            merges.append(f'{_xlsx_col(0)}{ri}:{_xlsx_col(NC-1)}{ri}')
+        cells = "".join(_xlsx_cell(ci, ri, val, style) for ci, val in enumerate(vals))
+        sheet_rows.append(f'<row r="{ri}" ht="{ht}" customHeight="1">{cells}</row>')
+    merge_xml = ""
+    if merges:
+        merge_xml = (f'<mergeCells count="{len(merges)}">'
+                     + "".join(f'<mergeCell ref="{m}"/>' for m in merges)
+                     + '</mergeCells>')
     sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
              '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-             '<cols><col min="1" max="1" width="10" customWidth="1"/>'
-             '<col min="2" max="2" width="18" customWidth="1"/>'
-             '<col min="3" max="3" width="24" customWidth="1"/>'
-             '<col min="4" max="4" width="34" customWidth="1"/></cols>'
-             '<sheetData>' + "".join(sheet_rows) + '</sheetData></worksheet>')
-    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-              '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-              '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
-              '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
-              '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
-              '<borders count="1"><border/></borders>'
-              '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-              '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-              '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
-              '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
-              '</styleSheet>')
+             '<sheetViews><sheetView workbookViewId="0" showGridLines="0"/></sheetViews>'
+             '<cols><col min="1" max="1" width="26" customWidth="1"/>'
+             '<col min="2" max="2" width="22" customWidth="1"/>'
+             '<col min="3" max="3" width="18" customWidth="1"/></cols>'
+             '<sheetData>' + "".join(sheet_rows) + '</sheetData>'
+             + merge_xml + '</worksheet>')
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="5">'
+        '<font><sz val="11"/><color rgb="FF243049"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="12"/><color rgb="FF8A4B00"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="12"/><color rgb="FF1E6B3A"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font>'
+        '</fonts>'
+        '<fills count="6">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF3B5998"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFE0B2"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFC8E6C9"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF5B7FC7"/><bgColor indexed="64"/></patternFill></fill>'
+        '</fills>'
+        '<borders count="3">'
+        '<border><left/><right/><top/><bottom/><diagonal/></border>'
+        '<border><left style="thin"><color rgb="FFD0D7E2"/></left>'
+        '<right style="thin"><color rgb="FFD0D7E2"/></right>'
+        '<top style="thin"><color rgb="FFD0D7E2"/></top>'
+        '<bottom style="thin"><color rgb="FFD0D7E2"/></bottom><diagonal/></border>'
+        '<border><left style="thin"><color rgb="FFFFFFFF"/></left>'
+        '<right style="thin"><color rgb="FFFFFFFF"/></right>'
+        '<top style="thin"><color rgb="FFFFFFFF"/></top>'
+        '<bottom style="thin"><color rgb="FFFFFFFF"/></bottom><diagonal/></border>'
+        '</borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="5">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+        '<xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+        '<xf numFmtId="0" fontId="3" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+        '<xf numFmtId="0" fontId="4" fillId="5" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+        '</cellXfs>'
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        '</styleSheet>')
     content_types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
@@ -4746,11 +4802,20 @@ def admin_export_xlsx():
     clean = _clean_folder_title(folder)
     cls = load_default_class()
     title = f"{cls} {clean} 收集情况"
-    rows = [[title]]
-    rows.append(["序号", "姓名", "学号", "提交情况"])
-    ordered = [("未交", n) for n in miss] + [("已交", n) for n in ok]
-    for i, (status, name) in enumerate(ordered, 1):
-        rows.append([str(i), name, sid.get(name, ""), status])
+    rows = [([title], "title"),
+            (["学号", "姓名", "提交情况"], "header")]
+    # 两组各自按学号升序(学号为空的排最后)
+    def by_sid(n):
+        v = sid.get(n, "")
+        return (v == "", v)
+    # 未缴交分组小标题 + 名单(按学号升序)
+    rows.append(([f"未缴交（{len(miss)}人）"], "group_miss"))
+    for name in sorted(miss, key=by_sid):
+        rows.append(([sid.get(name, ""), name, "未缴交"], "data"))
+    # 已缴交分组小标题 + 名单(按学号升序)
+    rows.append(([f"已缴交（{len(ok)}人）"], "group_ok"))
+    for name in sorted(ok, key=by_sid):
+        rows.append(([sid.get(name, ""), name, "已缴交"], "data"))
     data = build_xlsx(rows)
     dlname = f"{clean}收集情况.xlsx"
     # 中文文件名用 RFC5987 编码, 保证浏览器正确保存
