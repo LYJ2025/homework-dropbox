@@ -3775,6 +3775,8 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 .cfilter{display:flex;align-items:center;gap:10px;margin-bottom:18px;flex-wrap:wrap}
 .cfilter .lbl{font-size:13px;font-weight:700;color:#5a6a81}
 .cfilter select{min-width:200px;max-width:100%;font-size:14px}
+.cfilter #cyf,.cfilter #cym{min-width:0;width:88px;flex:0 0 auto}
+.cfilter .btn{flex:0 0 auto;white-space:nowrap}
 /* 免交名单 */
 .exchips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .exchip{font-weight:700;font-size:13.5px;color:#6b5414;padding:6px 12px;border-radius:10px;
