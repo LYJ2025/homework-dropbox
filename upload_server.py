@@ -376,6 +376,65 @@ except ValueError:
     _srv_max_mb = 500
 SRV_MAX_BYTES = _srv_max_mb * 1024 * 1024
 
+def student_upload_limit() -> int:
+    """同学端单文件上限(字节): 跟随管理页「上传设置」的 max_mb, 并以
+    MAX_UPLOAD_MB 作兜底硬上限(防止老师误设极大值占满磁盘)。管理端不受此限。"""
+    try:
+        mb = int(load_config().get("max_mb") or 200)
+    except (ValueError, TypeError):
+        mb = 200
+    return min(max(1, mb), _srv_max_mb) * 1024 * 1024
+
+
+def upload_content_length_exceeded() -> bool:
+    """仅查声明的 Content-Length(不解析 multipart), 用于在 request.files 之前快速拦截。
+    管理端不限。伪造 Content-Length 由 upload_size_exceeded 的实读检查兜底。"""
+    if is_admin():
+        return False
+    return (request.content_length or 0) > student_upload_limit()
+
+
+def upload_size_exceeded(f) -> bool:
+    """同学端是否超过体积上限(管理端 is_admin 一律 False=不限)。
+    两道检查: ①声明的 Content-Length(快, 正常客户端直接挡住);
+              ②流的真实字节数(防伪造 Content-Length / chunked 传输)。
+    调用方须保证 f 尚未落盘; 本函数会把流指针复位到 0, 便于随后 f.save()。"""
+    if is_admin():
+        return False
+    limit = student_upload_limit()
+    if (request.content_length or 0) > limit:
+        return True
+    try:
+        f.stream.seek(0, os.SEEK_END)
+        size = f.stream.tell()
+        f.stream.seek(0)
+    except Exception:
+        return False
+    return size > limit
+
+def _req_cache(key: str, loader):
+    """同一次请求内同一个文件只真正读一次。
+    管理页渲染时 .folder_meta.json / .folder_deadline.json 会被每个文件夹
+    反复读几十上百遍, 缓存后只需 1 次。跨请求自动失效(挂在 flask.g 上),
+    不会有读到旧数据的问题; 返回深拷贝, 免得调用方保存时改到缓存。"""
+    if not has_request_context():
+        return loader()
+    cache = getattr(g, "_load_cache", None)
+    if cache is None:
+        cache = {}
+        g._load_cache = cache
+    if key not in cache:
+        cache[key] = loader()
+    return copy.deepcopy(cache[key])
+
+def _req_cache_clear():
+    """任何写操作之后清空, 保证同一次请求里随后读到的是新值"""
+    if not has_request_context():
+        return
+    cache = getattr(g, "_load_cache", None)
+    if cache:
+        cache.clear()
+
 
 def _req_cache(key: str, loader):
     """同一次请求内同一个文件只真正读一次。
@@ -2152,7 +2211,7 @@ const drop=document.getElementById('drop'),pick=document.getElementById('pick'),
  whonone=document.getElementById('whonone');
 let dupQ=[], dupBusy=false;
 const MAX_MB=__MAX_MB__, MAX_FILES=__MAX_FILES__, ADMIN_MODE=__ADMIN_MODE__,
-      MAX_CONC=ADMIN_MODE?Infinity:1;  /* 管理端并发不限, 学生端串行 */;
+      MAX_CONC=ADMIN_MODE?5:1;  /* 管理端并发 5(浏览器同域 HTTP/1.1 约 6 条连接, 设 Infinity 不会更快只会瞬时压服务端), 学生端串行 */;
 function extRejectMsg(allowed, cur){
  var curTxt=cur?('.'+cur):'（没有扩展名）';
  return '当前文件夹仅支持以下扩展名『'+allowed.join('/')+'』，你上传的文件扩展名为『'+curTxt+'』，不合法。\\n'
@@ -2463,13 +2522,13 @@ function nextDup(){
   replaceSet.add(tt.id);
   tt.finished=false;tt.status='pending';tt.pct=0;tt.msg='';
   render();send(tt);
-  dupBusy=false;setTimeout(nextDup,0);
+  dupBusy=false;nextDup();  // 同步推进: 与 showDupRetry 共用唯一路径, 避免竞态覆盖 handler
  };
  dupCancel.onclick=function(){
   dupmask.classList.remove('on');
   tt.finished=true;tt.status='canceled';tt.msg='已取消上传';
   render();tick();
-  dupBusy=false;setTimeout(nextDup,0);
+  dupBusy=false;nextDup();  // 同步推进: 与 showDupRetry 共用唯一路径, 避免竞态覆盖 handler
  };
 }
 function send(t){
@@ -2848,9 +2907,7 @@ def index():
 @app.post("/upload")
 def upload():
     _t0 = time.time()
-    # 学生端硬上限: 管理端(is_admin)不限大小/不限数量。
-    # Content-Length 可能伪造, 因此对真实读取的字节数也做校验(见下方 read 后)。
-    if not is_admin() and (request.content_length or 0) > SRV_MAX_BYTES:
+    if upload_content_length_exceeded():
         abort(413)
     f = request.files.get("file")
     if not f or not f.filename:
@@ -2914,13 +2971,8 @@ def upload():
             name = f"{stem}({n}){ext}"
             path = os.path.join(target, name)
             n += 1
-    # 学生端: 实读字节数二次校验, 防止伪造 Content-Length 绕过
-    if not is_admin():
-        f.stream.seek(0, os.SEEK_END)
-        _size = f.stream.tell()
-        f.stream.seek(0)
-        if _size > SRV_MAX_BYTES:
-            abort(413)
+    if upload_size_exceeded(f):
+        abort(413)
     f.save(path)
     # 自动规范化: 识别出是名单里的谁, 就改成「学号 姓名」标准格式
     # (学号取名单里的, 不信文件名; 认不出/多人混淆/名单无学号时保持原样)
@@ -5224,6 +5276,8 @@ def api_upload_check():
 @app.post("/api/upload")
 def api_upload():
     """上传(与网页 /upload 同逻辑), 额外返回是否改名"""
+    if upload_content_length_exceeded():
+        return _err("too_large", "文件过大，服务器拒绝接收", 413)
     f = request.files.get("file")
     if not f or not f.filename:
         return _err("no_file", "没有收到文件")
@@ -5277,6 +5331,8 @@ def api_upload():
             name = f"{stem}({n}){ext}"
             path = os.path.join(target, name)
             n += 1
+    if upload_size_exceeded(f):
+        return _err("too_large", "文件过大，服务器拒绝接收", 413)
     f.save(path)
     final = auto_normalize(target, name, chosen)
     return _api({"ok": True, "name": final, "renamed": final != name,
