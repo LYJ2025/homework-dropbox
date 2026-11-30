@@ -4083,7 +4083,7 @@ def admin():
     _rec = _cfg.get("recognize", True)
     _norm = _cfg.get("normalize", True) and _rec
     norm_btn = (f'   <a class="btn" href="/admin/normalize'
-                f'&folder={quote(folder)}"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a9 9 0 0 1 1.8 4.7A9 9 0 0 1 18.5 10a9 9 0 0 1-4.7 1.8A9 9 0 0 1 12 16.5a9 9 0 0 1-1.8-4.7A9 9 0 0 1 5.5 10a9 9 0 0 1 4.7-1.8A9 9 0 0 1 12 3.5Z"/><path d="M18.5 16.5c.3.9.9 1.5 1.8 1.8-.9.3-1.5.9-1.8 1.8-.3-.9-.9-1.5-1.8-1.8.9-.3 1.5-.9 1.8-1.8Z"/></svg>规范文件名</a>' if _norm else '')
+                f'?folder={quote(folder)}"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a9 9 0 0 1 1.8 4.7A9 9 0 0 1 18.5 10a9 9 0 0 1-4.7 1.8A9 9 0 0 1 12 16.5a9 9 0 0 1-1.8-4.7A9 9 0 0 1 5.5 10a9 9 0 0 1 4.7-1.8A9 9 0 0 1 12 3.5Z"/><path d="M18.5 16.5c.3.9.9 1.5 1.8 1.8-.9.3-1.5.9-1.8 1.8-.3-.9-.9-1.5-1.8-1.8.9-.3 1.5-.9 1.8-1.8Z"/></svg>规范文件名</a>' if _norm else '')
     _chk_svg = ('<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
                 '<rect x="6" y="4.5" width="12" height="16" rx="2.2"/>'
@@ -4091,7 +4091,7 @@ def admin():
                 '<path d="m9 13 2 2 4-4.5"/></svg>')
     check_icon = (f'<button type=button class=ticbtn id=btnCheck title="作业核对" '
                   f'onclick="location=\'/admin/check'
-                  f'&folder={quote(folder)}\'">{_chk_svg}</button>'
+                  f'?folder={quote(folder)}\'">{_chk_svg}</button>'
                   if _rec else '')
     if not _rec:
         check_hint = ('名单识别已在「设置」里关闭——开启后右上角出现核对入口，'
@@ -4201,7 +4201,7 @@ def admin():
             ext_warn = (f'<p class=note style="display:block;color:#8a5a00">'
                         f'当前文件夹有 <b>{len(_bad)}</b> 个旧文件不符合格式，'
                         f'<a href="/admin/folder_ext/review'
-                        f'&folder={quote(folder)}">点此处理</a>。</p>')
+                        f'?folder={quote(folder)}">点此处理</a>。</p>')
     _my, _mm = ym_options()
     up_css, up_body, up_js = upload_pane_parts()
     page = (ADMIN_TPL
@@ -4595,7 +4595,8 @@ def admin_check():
     fdesc = folder
     scope = f"文件夹：{html.escape(fdesc)}"
     fopts = "".join(
-        f'<option value="{html.escape(f)}"{" selected" if f == folder else ""}>'
+        f'<option value="{html.escape(f)}" data-ym="{folder_ym(f)}"'
+        f'{" selected" if f == folder else ""}>'
         f'{html.escape(f)}</option>' for f in folders)
     note = ('<br><span style="color:#b8860b;font-size:13px">⚠️ 当前文件夹下没有任何文件，因此所有人都计入未交</span>'
             if not files else "")
