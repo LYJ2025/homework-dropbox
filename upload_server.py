@@ -2928,8 +2928,8 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
 .fdelform button{font:inherit}
 .goform{display:inline-flex;margin:0}
 .dlbar{display:flex;flex-direction:column;align-items:stretch;gap:10px;margin:2px 0 12px}
-.dlbar .tsel{width:100%;flex:1 1 auto}
-.dlbar .tsel select{flex:1 1 auto;min-width:0}
+.dlbar .tsel{width:auto;flex:0 0 auto}
+.dlbar .tsel select{flex:0 0 auto;width:auto;min-width:150px;max-width:260px}
 .dlbar .tsel-ym{width:auto;flex:0 0 auto}
 .dlbar .tsel-ym select{flex:0 0 auto;width:auto;min-width:86px}
 .dlpickrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
