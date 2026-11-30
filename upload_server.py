@@ -370,10 +370,12 @@ if not os.path.exists(TOKEN_FILE):
 ADMIN_TOKEN = open(TOKEN_FILE).read().strip()
 
 app = Flask(__name__)
+# 体积限制由上传路由手动执行(学生端最高 2048MB, 管理端不限)
+# MAX_UPLOAD_MB 是同学端硬上限, 默认 2048; 设置页 max_mb 只能在此范围内调。
 try:
-    _srv_max_mb = max(1, int(os.environ.get("MAX_UPLOAD_MB", "500")))
+    _srv_max_mb = max(1, int(os.environ.get("MAX_UPLOAD_MB", "2048")))
 except ValueError:
-    _srv_max_mb = 500
+    _srv_max_mb = 2048
 SRV_MAX_BYTES = _srv_max_mb * 1024 * 1024
 
 def student_upload_limit() -> int:
@@ -618,7 +620,7 @@ def load_config():
             if isinstance(data.get("template"), str) and data["template"].strip():
                 cfg["template"] = data["template"]
             if "max_mb" in data:
-                cfg["max_mb"] = _clamp(data["max_mb"], 10, 5000, cfg["max_mb"])
+                cfg["max_mb"] = _clamp(data["max_mb"], 10, 2048, cfg["max_mb"])
     except (OSError, ValueError):
         pass
     return cfg
@@ -628,7 +630,7 @@ def save_config(cfg):
         json.dump({"recognize": bool(cfg.get("recognize")),
                    "normalize": bool(cfg.get("normalize")),
                    "template": str(cfg.get("template") or DEFAULT_CONFIG["template"]),
-                   "max_mb": _clamp(cfg.get("max_mb"), 10, 5000, DEFAULT_CONFIG["max_mb"])},
+                   "max_mb": _clamp(cfg.get("max_mb"), 10, 2048, DEFAULT_CONFIG["max_mb"])},
                   f, ensure_ascii=False)
 
 def load_exempt() -> dict:
@@ -3348,8 +3350,8 @@ __UP_JS__
    <div class=fld>
     <span class=cap>上传单个文件大小上限</span>
     <div class=numrow>
-     <input type=number name=max_mb min=10 max=5000 value="__MAX_MB_CFG__">
-     <span class=unit>MB</span><span class=rng>（10–5000）</span>
+     <input type=number name=max_mb min=10 max=2048 value="__MAX_MB_CFG__">
+     <span class=unit>MB</span><span class=rng>（10–2048）</span>
     </div>
    </div>
    <button type=submit class=cta style="width:100%;margin-top:6px;text-align:center;justify-content:center">保存设置</button>
@@ -4503,7 +4505,7 @@ def admin_settings():
     tpl = (request.form.get("template") or "").strip()[:120]
     if template_valid(tpl):
         cfg["template"] = tpl
-    cfg["max_mb"] = _clamp(request.form.get("max_mb"), 10, 5000, cfg["max_mb"])
+    cfg["max_mb"] = _clamp(request.form.get("max_mb"), 10, 2048, cfg["max_mb"])
     save_config(cfg)
     save_default_class(request.form.get("class_name") or "")
     folder = norm_folder(request.form.get("folder"))
@@ -5519,7 +5521,7 @@ def api_admin_save_settings():
     if tpl and template_valid(tpl):
         cfg["template"] = tpl
     if "maxMb" in request.form:
-        cfg["max_mb"] = _clamp(request.form.get("maxMb"), 10, 5000, cfg["max_mb"])
+        cfg["max_mb"] = _clamp(request.form.get("maxMb"), 10, 2048, cfg["max_mb"])
     save_config(cfg)
     if "defaultClass" in request.form:
         save_default_class(request.form.get("defaultClass") or "")
