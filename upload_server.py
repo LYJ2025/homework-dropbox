@@ -370,7 +370,12 @@ if not os.path.exists(TOKEN_FILE):
 ADMIN_TOKEN = open(TOKEN_FILE).read().strip()
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = None  # 服务端不限制大小
+try:
+    _srv_max_mb = max(1, int(os.environ.get("MAX_UPLOAD_MB", "500")))
+except ValueError:
+    _srv_max_mb = 500
+SRV_MAX_BYTES = _srv_max_mb * 1024 * 1024
+
 
 def _req_cache(key: str, loader):
     """同一次请求内同一个文件只真正读一次。
@@ -408,14 +413,17 @@ def _need_login(e):
         return redirect("/admin/login?next=" + quote(nxt))
     return e
 
-@app.errorhandler(400)
+@app.errorhandler(413)@app.errorhandler(400)
 @app.errorhandler(403)
 def _json_reject(e):
     """上传接口的拒绝原因用 JSON 返回, 前端弹窗才能给出精确文案
     (不然浏览器会拿 Flask 的 HTML 错误页, 带出 '400 Bad Request' 前缀)"""
     p = request.path or ""
     if p.startswith("/upload") or p.startswith("/api/"):
-        msg = getattr(e, "description", "") or str(e)
+        if getattr(e, "code", 0) == 413:
+            msg = "文件过大，服务器拒绝接收"
+        else:
+            msg = getattr(e, "description", "") or str(e)
         return Response(json.dumps({"status": "error", "message": msg},
                                    ensure_ascii=False),
                         status=getattr(e, "code", 400),
@@ -755,18 +763,22 @@ def folder_closed(folder: str) -> bool:
 
 def folder_complete(folder: str) -> bool:
     """该文件夹是否已全部收齐(名单里除免交外都已提交)。
-    名单为空/全部免交不算收齐, 避免规则被误隐藏。"""
-    roster = load_roster()
-    if not roster:
-        return False
-    ex = set(exempt_of(folder, roster))
-    effective = [n for n in roster if n not in ex]
-    if not effective:
-        return False
-    files = [(rel, fn, p, mt, sz) for rel, fn, p, mt, sz in iter_all_files()
-             if match_folder(rel, folder)]
-    submitted, _matched, _unknown = match_roster(roster, files, load_roster_pairs())
-    return all(n in submitted for n in effective)
+    名单为空/全部免交不算收齐, 避免规则被误隐藏。
+    请求内 memoize: 管理页一次渲染会对每个文件夹调多次 folder_rule_inactive,
+    文件在一次请求内不会变, 因此只算一次。写操作后 _req_cache_clear() 会清掉。"""
+    def _calc():
+        roster = load_roster()
+        if not roster:
+            return False
+        ex = set(exempt_of(folder, roster))
+        effective = [n for n in roster if n not in ex]
+        if not effective:
+            return False
+        files = [(rel, fn, p, mt, sz) for rel, fn, p, mt, sz in iter_all_files()
+                 if match_folder(rel, folder)]
+        submitted, _matched, _unknown = match_roster(roster, files, load_roster_pairs())
+        return all(n in submitted for n in effective)
+    return _req_cache("folder_complete:" + folder, _calc)
 
 
 def folder_rule_inactive(folder: str) -> bool:
@@ -2133,14 +2145,14 @@ const drop=document.getElementById('drop'),pick=document.getElementById('pick'),
  dupmask=document.getElementById('dupmask'),duptext=document.getElementById('duptext'),
  duplist=document.getElementById('duplist'),dupReplace=document.getElementById('dupReplace'),
  dupCancel=document.getElementById('dupCancel'),
- dupQ=[],dupBusy=false,
  smallmask=document.getElementById('smallmask'),smalllist=document.getElementById('smalllist'),
  smallOk=document.getElementById('smallOk'),smallCancel=document.getElementById('smallCancel'),
  whomask=document.getElementById('whomask'),whotext=document.getElementById('whotext'),
  whofile=document.getElementById('whofile'),whopick=document.getElementById('whopick'),
  whonone=document.getElementById('whonone');
+let dupQ=[], dupBusy=false;
 const MAX_MB=__MAX_MB__, MAX_FILES=__MAX_FILES__, ADMIN_MODE=__ADMIN_MODE__,
-      MAX_CONC=ADMIN_MODE?3:1;
+      MAX_CONC=ADMIN_MODE?Infinity:1;  /* 管理端并发不限, 学生端串行 */;
 function extRejectMsg(allowed, cur){
  var curTxt=cur?('.'+cur):'（没有扩展名）';
  return '当前文件夹仅支持以下扩展名『'+allowed.join('/')+'』，你上传的文件扩展名为『'+curTxt+'』，不合法。\\n'
@@ -2836,6 +2848,10 @@ def index():
 @app.post("/upload")
 def upload():
     _t0 = time.time()
+    # 学生端硬上限: 管理端(is_admin)不限大小/不限数量。
+    # Content-Length 可能伪造, 因此对真实读取的字节数也做校验(见下方 read 后)。
+    if not is_admin() and (request.content_length or 0) > SRV_MAX_BYTES:
+        abort(413)
     f = request.files.get("file")
     if not f or not f.filename:
         abort(400, "没有文件")
@@ -2898,6 +2914,13 @@ def upload():
             name = f"{stem}({n}){ext}"
             path = os.path.join(target, name)
             n += 1
+    # 学生端: 实读字节数二次校验, 防止伪造 Content-Length 绕过
+    if not is_admin():
+        f.stream.seek(0, os.SEEK_END)
+        _size = f.stream.tell()
+        f.stream.seek(0)
+        if _size > SRV_MAX_BYTES:
+            abort(413)
     f.save(path)
     # 自动规范化: 识别出是名单里的谁, 就改成「学号 姓名」标准格式
     # (学号取名单里的, 不信文件名; 认不出/多人混淆/名单无学号时保持原样)
@@ -3145,7 +3168,7 @@ __UP_CSS__
 __CHECK_ICON__
   <button type=button class=ticbtn id=btnAnn title="公告栏"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v4a1 1 0 0 0 1 1h2l5.5 4V5L7 9H5a1 1 0 0 0-1 1Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a9 9 0 0 1 0 12"/></svg></button>
   <button type=button class=ticbtn id=btnCfg title="设置"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>
-  <a class=ticbtn href=/admin/logout title="退出登录" style="text-decoration:none"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4.5h3.5a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H15"/><path d="m10 8-4 4 4 4"/><path d="M6 12h9"/></svg></a>
+  <form method=post action=/admin/logout style="display:inline"><button type=submit class=ticbtn title="退出登录" style="border:0;background:none;cursor:pointer"><svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4.5h3.5a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H15"/><path d="m10 8-4 4 4 4"/><path d="M6 12h9"/></svg></button></form>
  </div>
 </div>
 <div class=tabs>
@@ -3536,19 +3559,21 @@ ffolder.onchange=()=>document.getElementById('ffilter').submit();
  var cnt=tgt?[].filter.call(tgt.options,function(o){return o.dataset.ym}).length:0;
  if(!cnt){fy.value='all';fm.value='all';render()}
 })();
+// 状态变更统一走 POST 表单: 跨站链接无法触发(SameSite=Lax cookie 不随跨站 POST 发送)
+function postGo(url,params){
+ const f=document.createElement('form');f.method='post';f.action=url;
+ Object.keys(params||{}).forEach(function(k){
+  const i=document.createElement('input');i.type='hidden';i.name=k;i.value=params[k];f.appendChild(i);});
+ document.body.appendChild(f);f.submit();}
 function goBack(act,name){
- let u='/admin/folder/'+act+'?folder='+encodeURIComponent(ffolder.value);
- if(name)u+='&name='+encodeURIComponent(name);
- location=u;}
+ postGo('/admin/folder/'+act,{folder:ffolder.value,name:name||''});}
 function addFolder(){const n=prompt('新文件夹名称：');
  if(n&&n.trim())goBack('add',n.trim());}
 function renFolder(){const f=ffolder.value;
  if(f==='all'||f==='__root__'){alert('请先在筛选中选择要重命名的具体文件夹');return;}
  const n=prompt('把文件夹「'+f+'」重命名为：',f);
  if(!n||!n.trim()||n.trim()===f)return;
- location='/admin/folder/rename?name='+encodeURIComponent(f)
-  +'&new='+encodeURIComponent(n.trim())
-  +'&folder='+encodeURIComponent(f);}
+ postGo('/admin/folder/rename',{name:f,new:n.trim(),folder:f});}
 const TRASH_ICO='<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15"/><path d="M9.5 7V5.2a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V7"/><path d="M6.5 7 7.5 20h9L17.5 7"/><path d="M10 11v5"/><path d="M14 11v5"/></svg>';
 const WARN_ICO='<svg class=svgico viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5 2.8 20h18.4Z"/><path d="M12 10v4"/><path d="M12 17.2v.1"/></svg>';
 let delArm=false,delT=null;
@@ -4072,14 +4097,20 @@ def _fail_save(d: dict):
     except OSError:
         pass
 
-def client_ip() -> str:
-    """真实客户端 IP: 服务跑在 nginx 反代后面, remote_addr 恒为 127.0.0.1,
-    必须取 nginx 写入的 X-Real-IP(由 nginx 覆盖设置, 不可被浏览器伪造)。"""
-    ip = (request.headers.get("X-Real-IP") or "").strip()
-    if not ip:
-        ip = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return ip or (request.remote_addr or "-")
+# 是否信任反代写入的 IP 头。默认关闭: 直连时信任 X-Real-IP 等于让客户端
+# 随意伪造 IP 绕过登录限速。只有确定前置 nginx 会覆盖该头时才开启。
+TRUST_PROXY_HEADERS = os.environ.get("TRUSTED_PROXY", "").strip().lower() in ("1", "true", "yes", "on")
 
+def client_ip() -> str:
+    """真实客户端 IP。只有显式开启 TRUSTED_PROXY 时才采信反代头:
+    X-Real-IP 直接信任; X-Forwarded-For 取第一段。否则用 remote_addr。"""
+    if TRUST_PROXY_HEADERS:
+        ip = (request.headers.get("X-Real-IP") or "").strip()
+        if not ip:
+            ip = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if ip:
+            return ip
+    return request.remote_addr or "-"
 LOGIN_TPL = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>管理员登录</title>
@@ -4126,7 +4157,7 @@ def admin_login_page():
     return Response(LOGIN_TPL.replace("__NEXT__", html.escape(_safe_next(request.args.get("next")), quote=True)),
                     mimetype="text/html")
 
-@app.get("/admin/logout")
+@app.post("/admin/logout")
 def admin_logout():
     resp = redirect("/admin/login")
     resp.delete_cookie("hw_admin")
@@ -4162,7 +4193,6 @@ def admin_login():
     hist.append(now)
     fails[ip] = hist
     _fail_save(fails)
-    time.sleep(0.5)          # 轻微延迟, 抬高暴力尝试成本
     if request.form.get("next"):
         return redirect("/admin/login?err=1")
     return Response(json.dumps({"ok": False, "msg": "密码错误"}, ensure_ascii=False),
@@ -4579,11 +4609,11 @@ def admin_folder_ext_delete_illegal():
             pass
     return redirect(f"/admin?folder={quote(folder)}&extdel={n}")
 
-@app.get("/admin/folder/add")
+@app.post("/admin/folder/add")
 def folder_add():
     if not is_admin():
         abort(401)
-    name = safe_name((request.args.get("name") or "").strip())[:32]
+    name = safe_name((request.form.get("name") or "").strip())[:32]
     if name and name not in list_folders():
         os.makedirs(os.path.join(UPLOAD_DIR, name), exist_ok=True)
         set_folder_meta(name)          # 记录创建年月, 之后按它归入年/月筛选
@@ -4602,13 +4632,13 @@ def folder_delete():
         drop_folder_rules(name)
     return redirect(f"/admin?{_back_query()}")
 
-@app.get("/admin/folder/rename")
+@app.post("/admin/folder/rename")
 def folder_rename():
     """重命名文件夹: 只改目录名, 里面的原封不动"""
     if not is_admin():
         abort(401)
-    old = safe_name((request.args.get("name") or "").strip())[:32]
-    new = safe_name((request.args.get("new") or "").strip())[:32]
+    old = safe_name((request.form.get("name") or "").strip())[:32]
+    new = safe_name((request.form.get("new") or "").strip())[:32]
     if old and new and old != new and old in list_folders() \
        and new not in list_folders():
         os.rename(os.path.join(UPLOAD_DIR, old), os.path.join(UPLOAD_DIR, new))
@@ -5274,7 +5304,6 @@ def api_login():
     hist.append(now)
     fails[ip] = hist
     _fail_save(fails)
-    time.sleep(0.5)
     return _err("bad_password", "密码错误", 401)
 
 
