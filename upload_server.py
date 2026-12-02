@@ -2295,14 +2295,15 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
   syncDL();
   if(hint){
    if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
-   else if(fellBack){hint.textContent='当前年月暂无新建文件夹，已自动显示全部';hint.classList.add('show')}
+   else if(fellBack){hint.textContent='当前年月暂无新建文件夹，已显示最近有文件夹的月份';hint.classList.add('show')}
    else {hint.textContent='';hint.classList.remove('show')}
   }
   return list.length;
  }
+ var _yms=src.map(function(o){return o.ym}).filter(Boolean).sort().reverse();
  fy.value=[].some.call(fy.options,function(o){return o.value===curY})?curY:'all';
  fm.value=curM;
- if(!render()){fellBack=true;fy.value='all';fm.value='all';render()}
+ if(!render()&&_yms.length){fellBack=true;fy.value=_yms[0].slice(0,4);fm.value=_yms[0].slice(5,7);render()}
  fy.onchange=fm.onchange=function(){fellBack=false;render()};
  fs.addEventListener('change',syncDL);
 })();
@@ -3458,15 +3459,16 @@ __UP_JS__
   f.value=list.some(function(o){return o.v===prev})?prev:'';
   if(hint){
    if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
-   else if(fellBack){hint.textContent='当前年月暂无文件夹，已自动显示全部';hint.classList.add('show')}
+   else if(fellBack){hint.textContent='当前年月暂无文件夹，已显示最近有文件夹的月份';hint.classList.add('show')}
    else {hint.textContent='';hint.classList.remove('show')}
   }
   syncEditor();
   return list.length;
  }
+ var _yms=src.map(function(o){return o.ym}).filter(Boolean).sort().reverse();
  yf.value=[].some.call(yf.options,function(o){return o.value===curY})?curY:'all';
  ym.value=curM;
- if(!render()){fellBack=true;yf.value='all';ym.value='all';render()}
+ if(!render()&&_yms.length){yf.value=_yms[0].slice(0,4);ym.value=_yms[0].slice(5,7);render()}
  yf.onchange=ym.onchange=function(){fellBack=false;render()};
  f.onchange=syncEditor;
  syncEditor();
@@ -3538,15 +3540,16 @@ __UP_JS__
   f.value=list.some(function(o){return o.v===prev})?prev:'';
   if(hint){
    if(!list.length){hint.textContent='所选年月没有文件夹，请换个年月，或选「全部」';hint.classList.add('show')}
-   else if(fellBack){hint.textContent='当前年月暂无文件夹，已自动显示全部';hint.classList.add('show')}
+   else if(fellBack){hint.textContent='当前年月暂无文件夹，已显示最近有文件夹的月份';hint.classList.add('show')}
    else {hint.textContent='';hint.classList.remove('show')}
   }
   syncEditor();
   return list.length;
  }
+ var _yms=src.map(function(o){return o.ym}).filter(Boolean).sort().reverse();
  yf.value=[].some.call(yf.options,function(o){return o.value===curY})?curY:'all';
  ym.value=curM;
- if(!render()){fellBack=true;yf.value='all';ym.value='all';render()}
+ if(!render()&&_yms.length){yf.value=_yms[0].slice(0,4);ym.value=_yms[0].slice(5,7);render()}
  yf.onchange=ym.onchange=function(){fellBack=false;render()};
  f.onchange=syncEditor;
  syncEditor();
@@ -3611,15 +3614,18 @@ ffolder.onchange=()=>{ if(_rendering)return; document.getElementById('ffilter').
   _rendering=false;
  }
  fy.onchange=fm.onchange=render;
- // 默认落在「当前年 + 当前月」; 当月一个文件夹都没有时退回「全部」
+ // 默认落在「当前年 + 当前月」; 当月确实没有文件夹时, 退到"最近一个有文件夹的年月"
+ // (不再退回「全部」——那样各月份的文件夹会混在一起, 看不出当月的)
  var now=new Date(),curY=String(now.getFullYear()),
      curM=('0'+(now.getMonth()+1)).slice(-2);
+ var _tgt=document.getElementById('ffolder');
+ var _yms=_tgt?[].map.call(_tgt.options,function(o){return o.dataset.ym||''}).filter(Boolean).sort().reverse():[];
  fy.value=[].some.call(fy.options,function(o){return o.value===curY})?curY:'all';
  fm.value=curM;
  render();
- var tgt=document.getElementById('ffolder');
- var cnt=tgt?[].filter.call(tgt.options,function(o){return o.dataset.ym}).length:0;
- if(!cnt){fy.value='all';fm.value='all';render()}
+ if(_yms.length&&!(_yms.some(function(y){return y.slice(0,4)===fy.value&&y.slice(5,7)===fm.value}))){
+  fy.value=_yms[0].slice(0,4);fm.value=_yms[0].slice(5,7);render();
+ }
 })();
 // 状态变更统一走 POST 表单: 跨站链接无法触发(SameSite=Lax cookie 不随跨站 POST 发送)
 function postGo(url,params){
@@ -4109,8 +4115,10 @@ __SKIPSEC__
   fm.value=curM;
  }
  render();
- var vis=[].filter.call(sel.options,function(o){return o.dataset.ym}).length;
- if(!vis){fy.value='all';fm.value='all';render()}
+ var _yms=src.map(function(o){return o.ym}).filter(Boolean).sort().reverse();
+ if(!_yms.some(function(y){return y.slice(0,4)===fy.value&&y.slice(5,7)===fm.value})&&_yms.length){
+  fy.value=_yms[0].slice(0,4);fm.value=_yms[0].slice(5,7);render();
+ }
  fy.onchange=fm.onchange=function(){
   var keep=sel.value;render();
   if(keep&&keep!=='all'&&keep!=='__root__'&&sel.value!==keep){
