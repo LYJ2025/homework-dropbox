@@ -474,8 +474,9 @@ def _need_login(e):
         return redirect("/admin/login?next=" + quote(nxt))
     return e
 
-@app.errorhandler(413)@app.errorhandler(400)
+@app.errorhandler(400)
 @app.errorhandler(403)
+@app.errorhandler(413)
 def _json_reject(e):
     """上传接口的拒绝原因用 JSON 返回, 前端弹窗才能给出精确文案
     (不然浏览器会拿 Flask 的 HTML 错误页, 带出 '400 Bad Request' 前缀)"""
@@ -2268,7 +2269,7 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
  function syncDL(){
   if(!dlhint)return;
   var o=fs.options[fs.selectedIndex], d=o?(o.dataset.deadline||''):'', closed=isClosedOpt(o);
-  if(d){dlhint.textContent=(closed?'已截止 ':'截止 ')+d;dlhint.classList.toggle('closed',closed);dlhint.classList.add('show')}
+  if(d){dlhint.textContent=(closed?(ADMIN_MODE?'已截止（管理员不受限）':'已截止 '):'截止 ')+d;dlhint.classList.toggle('closed',closed);dlhint.classList.add('show')}
   else {dlhint.textContent='';dlhint.classList.remove('show');dlhint.classList.remove('closed')}
  }
  function render(){
@@ -2309,7 +2310,8 @@ drop.ondragover=e=>{e.preventDefault();drop.classList.add('on')};
 drop.ondragleave=()=>drop.classList.remove('on');
 drop.ondrop=e=>{e.preventDefault();drop.classList.remove('on');addFiles(e.dataTransfer.files)};
 function addFiles(list){
- if(folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
+ // 截止限制只对同学生效: 管理员上传不受截止时间约束(后端 /upload、/api/upload 同样跳过)
+ if(!ADMIN_MODE&&folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
  if(started&&queue.some(t=>t.status==='pending'||t.status==='uploading')){
   msg.textContent='还有文件在上传中，请等待完成或取消后再添加';msg.className='msg err';return;}
  if(MAX_FILES<=1){
@@ -2471,7 +2473,8 @@ function askSmall(){
 }
 go.onclick=()=>{
  if(!fself.value){msg.textContent='请先选择要提交到的文件夹';msg.className='msg err';return;}
- if(folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
+ // 截止限制只对同学生效: 管理员上传不受截止时间约束(后端 /upload、/api/upload 同样跳过)
+ if(!ADMIN_MODE&&folderClosed()){var _dm='该文件夹已于 '+folderDeadlineText()+' 截止，不能再上传';msg.textContent=_dm;msg.className='msg err';alert(_dm);return;}
  if(!ADMIN_MODE){
   const _fo=fself.options[fself.selectedIndex];
   const allowed=(_fo&&_fo.dataset.ext)?_fo.dataset.ext.split(',').map(x=>x.trim().toLowerCase()).filter(Boolean):[];
