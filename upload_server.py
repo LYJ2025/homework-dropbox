@@ -813,6 +813,14 @@ def deadline_dt(folder: str):
     except ValueError:
         return None
 
+def deadline_ym(folder: str) -> str:
+    """该文件夹截止时刻所在年月 'YYYY-MM'; 没设置/解析失败返回空串。
+    用于按月筛选: 跨月作业(如 11.28 创建、12.3 截止)在两个月份都该出现,
+    所以筛选时把"创建年月"和"截止年月"一起算进来。"""
+    dt = deadline_dt(folder)
+    return f"{dt.year:04d}-{dt.month:02d}" if dt else ""
+
+
 def deadline_ts(folder: str) -> int:
     """截止时刻的毫秒时间戳; 没设置为 0"""
     dt = deadline_dt(folder)
@@ -2255,7 +2263,7 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
      dlhint=document.getElementById('dlhint');
  if(!fy||!fm||!fs)return;
  var src=Array.prototype.slice.call(fs.querySelectorAll('option[data-ym]'))
-   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dl:o.dataset.deadline||'',ts:o.dataset.deadlineTs||'',cl:o.dataset.closed||'',ext:o.dataset.ext||''}});
+   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dlYm:o.dataset.dlYm||'',dl:o.dataset.deadline||'',ts:o.dataset.deadlineTs||'',cl:o.dataset.closed||'',ext:o.dataset.ext||''}});
  if(!src.length){if(hint){hint.textContent='还没有任何文件夹，请联系老师新建';hint.classList.add('show')}return}
  var now=new Date(),
      curY=String(now.getFullYear()),
@@ -2274,11 +2282,11 @@ pick.onchange=()=>{addFiles(pick.files);pick.value='';};
  }
  function render(){
   var y=fy.value,m=fm.value,prev=fs.value;
+  // 命中"创建年月"或"截止年月"都算: 跨月作业(11.28创建/12.3截止)在两个月都能看到
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(m==='all'||v.slice(5,7)===m)};
   var list=src.filter(function(o){
    if(!o.ym)return y==='all'&&m==='all';
-   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
-   if(m!=='all'&&o.ym.slice(5,7)!==m)return false;
-   return true;
+   return _hit(o.ym)||_hit(o.dlYm);
   });
   while(fs.firstChild)fs.removeChild(fs.firstChild);
   var ph=document.createElement('option');
@@ -2814,6 +2822,9 @@ def index_html(embed: bool = False) -> str:
             attrs += ' data-closed="1"'
         if ex:
             attrs += f' data-ext="{html.escape(ex)}"'
+        _dym = deadline_ym(d)
+        if _dym:
+            attrs += f' data-dl-ym="{_dym}"'
         opts += (f'<option value="{html.escape(d)}" data-ym="{yms[d]}"{attrs}>'
                  f'{html.escape(d + suffix)}</option>')
     # 年/月 筛选: 年 = 实际出现过的年份; 月 = 01..12
@@ -3423,15 +3434,16 @@ __UP_JS__
      hint=document.getElementById('dlymhint'), cur=document.getElementById('dlcur');
  if(!f||!yf||!ym||!dateEl||!timeEl)return;
  var src=Array.prototype.slice.call(f.querySelectorAll('option[data-ym]'))
-  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dt:o.dataset.dt||''}});
+  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dlYm:o.dataset.dlYm||'',dt:o.dataset.dt||''}});
  var now=new Date(), curY=String(now.getFullYear()), curM=('0'+(now.getMonth()+1)).slice(-2), fellBack=false;
  function filterRows(){
   var box=document.getElementById('dlrows'), emp=document.getElementById('dlrowsEmpty');
   if(!box)return;
   var y=yf.value, mm=ym.value, n=0;
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(mm==='all'||v.slice(5,7)===mm)};
   Array.prototype.forEach.call(box.querySelectorAll('.ftplrow'), function(r){
-   var q=r.getAttribute('data-ym')||'';
-   var ok=(y==='all'||q.slice(0,4)===y)&&(mm==='all'||q.slice(5,7)===mm);
+   var q=r.getAttribute('data-ym')||'', dq=r.getAttribute('data-dl-ym')||'';
+   var ok=_hit(q)||_hit(dq);
    r.style.display=ok?'':'none';
    if(ok)n++;
   });
@@ -3447,11 +3459,10 @@ __UP_JS__
  }
  function render(){
   var y=yf.value,mm=ym.value,prev=f.value;
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(mm==='all'||v.slice(5,7)===mm)};
   var list=src.filter(function(o){
    if(!o.ym)return y==='all'&&mm==='all';
-   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
-   if(mm!=='all'&&o.ym.slice(5,7)!==mm)return false;
-   return true;
+   return _hit(o.ym)||_hit(o.dlYm);
   });
   while(f.firstChild)f.removeChild(f.firstChild);
   var ph=document.createElement('option');ph.value='';ph.disabled=true;ph.selected=true;ph.textContent='请选择文件夹';f.appendChild(ph);
@@ -3506,15 +3517,16 @@ __UP_JS__
      val=document.getElementById('extvalue'), hint=document.getElementById('extymhint'), cur=document.getElementById('extcur');
  if(!f||!yf||!ym||!val)return;
  var src=Array.prototype.slice.call(f.querySelectorAll('option[data-ym]'))
-  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',ext:o.dataset.ext||''}});
+  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dlYm:o.dataset.dlYm||'',ext:o.dataset.ext||''}});
  var now=new Date(), curY=String(now.getFullYear()), curM=('0'+(now.getMonth()+1)).slice(-2), fellBack=false;
  function filterRows(){
   var box=document.getElementById('extrows'), emp=document.getElementById('extrowsEmpty');
   if(!box)return;
   var y=yf.value, mm=ym.value, n=0;
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(mm==='all'||v.slice(5,7)===mm)};
   Array.prototype.forEach.call(box.querySelectorAll('.ftplrow'), function(r){
-   var q=r.getAttribute('data-ym')||'';
-   var ok=(y==='all'||q.slice(0,4)===y)&&(mm==='all'||q.slice(5,7)===mm);
+   var q=r.getAttribute('data-ym')||'', dq=r.getAttribute('data-dl-ym')||'';
+   var ok=_hit(q)||_hit(dq);
    r.style.display=ok?'':'none';
    if(ok)n++;
   });
@@ -3528,11 +3540,10 @@ __UP_JS__
  }
  function render(){
   var y=yf.value,mm=ym.value,prev=f.value;
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(mm==='all'||v.slice(5,7)===mm)};
   var list=src.filter(function(o){
    if(!o.ym)return y==='all'&&mm==='all';
-   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
-   if(mm!=='all'&&o.ym.slice(5,7)!==mm)return false;
-   return true;
+   return _hit(o.ym)||_hit(o.dlYm);
   });
   while(f.firstChild)f.removeChild(f.firstChild);
   var ph=document.createElement('option');ph.value='';ph.disabled=true;ph.selected=true;ph.textContent='请选择文件夹';f.appendChild(ph);
@@ -3587,18 +3598,17 @@ ffolder.onchange=()=>{ if(_rendering)return; document.getElementById('ffilter').
  const cache={};
  targets.forEach(function(s){
   cache[s.id]=Array.prototype.slice.call(s.querySelectorAll('option'))
-   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',fixed:!o.dataset.ym}});
+   .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dlYm:o.dataset.dlYm||'',fixed:!o.dataset.ym}});
  });
  function render(){
   _rendering=true;
   const y=fy.value,m=fm.value;
   targets.forEach(function(s){
    const keep=s.value;
+   const _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(m==='all'||v.slice(5,7)===m)};
    const list=cache[s.id].filter(function(o){
     if(o.fixed)return true;
-    if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
-    if(m!=='all'&&o.ym.slice(5,7)!==m)return false;
-    return true;
+    return _hit(o.ym)||_hit(o.dlYm);
    });
    while(s.firstChild)s.removeChild(s.firstChild);
    list.forEach(function(o){
@@ -3921,21 +3931,19 @@ h3{font-size:16px;font-weight:700;color:#31405e;margin-bottom:12px}
      sel=document.getElementById('cfolder');
  if(!fy||!fm||!sel)return;
  var src=Array.prototype.slice.call(sel.querySelectorAll('option[data-ym]'))
-  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||''}});
+  .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',dlYm:o.dataset.dlYm||''}});
  if(!src.length)return;
  function go(v){location='/admin/check?folder='+encodeURIComponent(v)}
  function render(){
   var y=fy.value,m=fm.value,keep=sel.value;
-  var list=src.filter(function(o){
-   if(y!=='all'&&o.ym.slice(0,4)!==y)return false;
-   if(m!=='all'&&o.ym.slice(5,7)!==m)return false;
-   return true;
-  });
+  var _hit=function(v){return !!v&&(y==='all'||v.slice(0,4)===y)&&(m==='all'||v.slice(5,7)===m)};
+  var list=src.filter(function(o){ return _hit(o.ym)||_hit(o.dlYm); });
   if(!list.length)return;
   while(sel.firstChild)sel.removeChild(sel.firstChild);
   list.forEach(function(o){
    var e=document.createElement('option');
    e.value=o.v;e.textContent=o.t;e.dataset.ym=o.ym;
+   if(o.dlYm)e.dataset.dlYm=o.dlYm;   // 重建时保留, 否则切换一次筛选后跨月判断就丢了
    sel.appendChild(e);
   });
   var stillOk=list.some(function(o){return o.v===keep});
@@ -4133,7 +4141,7 @@ def folder_options(cur: str) -> str:
     rows = ""
     for d in list_folders():
         sel = " selected" if cur == d else ""
-        rows += (f'    <option value="{html.escape(d)}" data-ym="{folder_ym(d)}"{sel}>'
+        rows += (f'    <option value="{html.escape(d)}" data-ym="{folder_ym(d)}" data-dl-ym="{deadline_ym(d)}"{sel}>'
                  f'{html.escape(d)}</option>\n')
     return rows.rstrip("\n")
 
@@ -4376,6 +4384,7 @@ def admin():
     for _f in list_folders():
         _dt = _dls.get(_f, "")
         _dlfopts += (f'<option value="{html.escape(_f)}" data-ym="{folder_ym(_f)}" '
+                     f'data-dl-ym="{deadline_ym(_f)}" '
                      f'data-dt="{html.escape(_dt)}">{html.escape(_f)}</option>')
     # 已设置的截止时间列表: 只列还没到期的; 已过期 = 失效, 不再展示(上传也已被拦)
     _dlrows = ""
@@ -4383,7 +4392,7 @@ def admin():
         _dt = _dls.get(_f, "")
         if not _dt or folder_rule_inactive(_f):
             continue
-        _dlrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
+        _dlrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}" data-dl-ym="{deadline_ym(_f)}">'
                     f'<span class=ftag>{html.escape(_f)}</span>'
                     f'<span class=ftpltpl>截止 {html.escape(deadline_text(_dt))}</span>'
                     f'<form method=post action=/admin/folder_deadline class=ftplxform '
@@ -4404,6 +4413,7 @@ def admin():
     for _f in list_folders():
         _ex = ",".join(_exts.get(_f, []))
         _extfopts += (f'<option value="{html.escape(_f)}" data-ym="{folder_ym(_f)}" '
+                      f'data-dl-ym="{deadline_ym(_f)}" '
                       f'data-ext="{html.escape(_ex)}">{html.escape(_f)}</option>')
     # 已设置的格式限制列表(按年月过滤, 由前端 JS 控制显示)
     _extrows = ""
@@ -4411,7 +4421,7 @@ def admin():
         _ex = _exts.get(_f, [])
         if not _ex or folder_rule_inactive(_f):
             continue
-        _extrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}">'
+        _extrows += (f'<div class=ftplrow data-ym="{folder_ym(_f)}" data-dl-ym="{deadline_ym(_f)}">'
                      f'<span class=ftag>{html.escape(_f)}</span>'
                      f'<span class=ftpltpl>允许 {html.escape(", ".join(_ex))}</span>'
                      f'<form method=post action=/admin/folder_ext class=ftplxform '
@@ -4842,7 +4852,7 @@ def admin_check():
     fdesc = folder
     scope = f"文件夹：{html.escape(fdesc)}"
     fopts = "".join(
-        f'<option value="{html.escape(f)}" data-ym="{folder_ym(f)}"'
+        f'<option value="{html.escape(f)}" data-ym="{folder_ym(f)}" data-dl-ym="{deadline_ym(f)}"'
         f'{" selected" if f == folder else ""}>'
         f'{html.escape(f)}</option>' for f in folders)
     note = ('<br><span style="color:#b8860b;font-size:13px">⚠️ 当前文件夹下没有任何文件，因此所有人都计入未交</span>'
@@ -5237,6 +5247,7 @@ def api_folders():
             cnt = 0
         out.append({"name": d, "ym": folder_ym(d), "count": cnt,
                     "deadline": deadline_md(d),
+                    "dlYm": deadline_ym(d),
                     "deadlineTs": deadline_ts(d),
                     "closed": folder_closed(d),
                     "allowedExt": _extmap.get(d, [])})
