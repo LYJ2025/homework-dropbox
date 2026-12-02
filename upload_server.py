@@ -3684,6 +3684,25 @@ const tabManage=document.getElementById('tabManage'),tabUpload=document.getEleme
  tabAnn=document.getElementById('tabAnn'),tabCfg=document.getElementById('tabCfg'),
  bM=document.getElementById('tabBtnManage'),bU=document.getElementById('tabBtnUpload'),
  btnAnn=document.getElementById('btnAnn'),btnCfg=document.getElementById('btnCfg');
+// 局部刷新文件列表: fetch 当前页 -> 只替换 #tabManage 内容, 失败静默保留旧内容。
+// 原来的 location.reload() 在弱网/断网时会跳断网页并反复重载, 表现为"一直闪一直卡"。
+let _rmBusy=false;
+async function refreshManage(){
+ if(_rmBusy)return; _rmBusy=true;
+ try{
+  const r=await fetch(location.href,{cache:'no-store'});
+  if(!r.ok)return;
+  const html=await r.text();
+  const doc=new DOMParser().parseFromString(html,'text/html');
+  const fresh=doc.getElementById('tabManage'),cur=document.getElementById('tabManage');
+  if(!fresh||!cur)return;
+  const keepSearch=(document.getElementById('fsrch')||{}).value||'';
+  cur.innerHTML=fresh.innerHTML;
+  if(window.__initFileSearch)window.__initFileSearch();
+  const si=document.getElementById('fsrch'); if(si&&keepSearch){si.value=keepSearch;si.dispatchEvent(new Event('input'));}
+ }catch(e){/* 离线: 保留现有内容, 绝不跳断网页 */}
+ finally{_rmBusy=false;}
+}
 function showTab(w){
  const pages={manage:tabManage,upload:tabUpload,ann:tabAnn,cfg:tabCfg};
  for(const k in pages){pages[k].style.display=(k===w)?'block':'none';}
@@ -3692,7 +3711,7 @@ function showTab(w){
  bU.classList.toggle('on',w==='upload');
  btnAnn.classList.toggle('on',w==='ann');
  btnCfg.classList.toggle('on',w==='cfg');
- if(w==='manage')location.reload();  // 切回管理页时刷新, 看到最新文件
+ if(w==='manage')refreshManage();  // 局部刷新文件列表, 不再整页 reload(弱网会闪/卡死)
 }
 bM.onclick=()=>showTab('manage');
 bU.onclick=()=>showTab('upload');
@@ -3729,7 +3748,8 @@ if(tplIn){tplIn.oninput=updTpl;updTpl();}
 
 // 文件列表：按文件名即时筛选（纯前端，不请求服务器）
 // 规则：不区分大小写；空格分隔多个关键词时需全部命中（AND）；Esc 或 × 清空
-(function(){
+// 抽成具名函数: 局部刷新替换 DOM 后需重新绑定一次
+window.__initFileSearch=function(){
  const inp=document.getElementById('fsrch'),clr=document.getElementById('fclr'),
   body=document.querySelector('.lbody'),cnt=document.getElementById('fcount'),
   emp=document.getElementById('fempty');
@@ -3764,7 +3784,8 @@ if(tplIn){tplIn.oninput=updTpl;updTpl();}
   if(e.key==='Escape'){inp.value='';apply();inp.blur();}
  });
  clr.addEventListener('click',()=>{inp.value='';apply();inp.focus();});
-})();
+};
+window.__initFileSearch();
 </script>
 </body></html>""")
 
