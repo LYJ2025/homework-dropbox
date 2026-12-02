@@ -3565,8 +3565,12 @@ __NORM_BTN__
 __WARN__
 <script>
 const ffolder=document.getElementById('ffolder');
-// 文件夹变化即自动筛选
-ffolder.onchange=()=>document.getElementById('ffilter').submit();
+// 文件夹变化即自动筛选。
+// _rendering 期间禁止提交: render() 会清空并重建下拉选项, 部分浏览器(移动端 Edge)
+// 在选中的 option 被移除时会派发 change, 进而 submit -> 整页重载 -> 再 render ->
+// 再 change ... 形成无限重载(表现为"一直闪一直卡")。加标志彻底断开这条链。
+let _rendering=false;
+ffolder.onchange=()=>{ if(_rendering)return; document.getElementById('ffilter').submit(); };
 // 按「年月」筛选文件夹下拉: 只缩小候选; 若当前选中的文件夹被过滤掉, 退回「全部」并提交
 (function(){
  const fy=document.getElementById('myf'),fm=document.getElementById('mym');
@@ -3580,6 +3584,7 @@ ffolder.onchange=()=>document.getElementById('ffilter').submit();
    .map(function(o){return {v:o.value,t:o.textContent,ym:o.dataset.ym||'',fixed:!o.dataset.ym}});
  });
  function render(){
+  _rendering=true;
   const y=fy.value,m=fm.value;
   targets.forEach(function(s){
    const keep=s.value;
@@ -3597,10 +3602,10 @@ ffolder.onchange=()=>document.getElementById('ffilter').submit();
     s.appendChild(e);
    });
    s.value=list.some(function(o){return o.v===keep})?keep:(list[0]?list[0].v:'all');
-   if(s.id==='ffolder'&&keep!==s.value&&keep!=='all'&&keep!=='__root__'){
-    document.getElementById('ffilter').submit();
-   }
+   // 不再自动提交: 原实现在"当前选中的文件夹被年月过滤掉"时会 submit 整页,
+   // 与上面的 change 一起可能形成重载死循环。现在只同步下拉显示, 由用户主动选择时再提交。
   });
+  _rendering=false;
  }
  fy.onchange=fm.onchange=render;
  // 默认落在「当前年 + 当前月」; 当月一个文件夹都没有时退回「全部」
@@ -3686,23 +3691,6 @@ const tabManage=document.getElementById('tabManage'),tabUpload=document.getEleme
  btnAnn=document.getElementById('btnAnn'),btnCfg=document.getElementById('btnCfg');
 // 局部刷新文件列表: fetch 当前页 -> 只替换 #tabManage 内容, 失败静默保留旧内容。
 // 原来的 location.reload() 在弱网/断网时会跳断网页并反复重载, 表现为"一直闪一直卡"。
-let _rmBusy=false;
-async function refreshManage(){
- if(_rmBusy)return; _rmBusy=true;
- try{
-  const r=await fetch(location.href,{cache:'no-store'});
-  if(!r.ok)return;
-  const html=await r.text();
-  const doc=new DOMParser().parseFromString(html,'text/html');
-  const fresh=doc.getElementById('tabManage'),cur=document.getElementById('tabManage');
-  if(!fresh||!cur)return;
-  const keepSearch=(document.getElementById('fsrch')||{}).value||'';
-  cur.innerHTML=fresh.innerHTML;
-  if(window.__initFileSearch)window.__initFileSearch();
-  const si=document.getElementById('fsrch'); if(si&&keepSearch){si.value=keepSearch;si.dispatchEvent(new Event('input'));}
- }catch(e){/* 离线: 保留现有内容, 绝不跳断网页 */}
- finally{_rmBusy=false;}
-}
 function showTab(w){
  const pages={manage:tabManage,upload:tabUpload,ann:tabAnn,cfg:tabCfg};
  for(const k in pages){pages[k].style.display=(k===w)?'block':'none';}
@@ -3711,7 +3699,7 @@ function showTab(w){
  bU.classList.toggle('on',w==='upload');
  btnAnn.classList.toggle('on',w==='ann');
  btnCfg.classList.toggle('on',w==='cfg');
- if(w==='manage')refreshManage();  // 局部刷新文件列表, 不再整页 reload(弱网会闪/卡死)
+ // 切回文件管理只改变显示, 不发起网络请求(避免任何刷新循环)
 }
 bM.onclick=()=>showTab('manage');
 bU.onclick=()=>showTab('upload');
